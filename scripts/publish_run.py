@@ -665,6 +665,15 @@ def build(rdir, runs_repo, args):
             ok = ui.notna().to_numpy()
             np.add.at(ph1, (ui.to_numpy()[ok].astype(int), hours.of(ch)[ok]),
                       (ch.phase1_mw - ch.da_mw).to_numpy()[ok])
+        # with [redispatch.phase1].ac_check the rows also hold the AC check's own changes, which real time's
+        # anchor (and so rd_s - bal_s2) already contains: take them out, as traded_volume() does, or they count
+        # twice in the split by type (review 29 Nov 2026, R8-2/C8: 2024 "up by wind and solar" about 3x too high)
+        if (rdir / "rd_phase1_ac.csv").exists():
+            for ch in pd.read_csv(rdir / "rd_phase1_ac.csv", chunksize=CHUNK, usecols=["date", "hour", "unit", "ac_mw"]):
+                ch = ch[ch.date.isin(hours.day_i)]
+                ui = ch.unit.map(uidx)
+                ok = ui.notna().to_numpy()
+                np.add.at(ph1, (ui.to_numpy()[ok].astype(int), hours.of(ch)[ok]), -ch.ac_mw.to_numpy()[ok])
         dlt = dlt + ph1[plant]
         print(f"  phase I in the chain: {np.clip(ph1, 0, None).sum() / 1e3:.0f} GWh up, "
               f"{np.clip(-ph1, 0, None).sum() / 1e3:.0f} GWh down added to the redispatch")

@@ -94,6 +94,7 @@ const SCENARIO_ON = [("costs.gas_unit_efficiency", "enabled", "true"),
                      ("islands", "remove_isolated", "true"),
                      ("crossborder", "enabled", "false"),
                      ("redispatch", "frozen_fuels", "[\"Nuclear\", \"Biomass\"]"),
+                     ("chp", "scenario_skip_blocks", "[\"waste\"]"),   # EMPIRE's Bio + Waste carry this fleet (review 29 Nov)
                      ("midterm4", "es_rule_curve_file", "\"Data/hydro_state/es_rule_curves_2014_2023.csv\"")]
 const GAS_ON = [("costs.gas_unit_efficiency", "enabled", "true"),
                 ("unit_commitment", "enabled", "true"),

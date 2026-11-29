@@ -1628,6 +1628,12 @@ minihydro_min_frac     = 0.90
 # AC redispatch sees the injection.  Industrial CHP sits at industrial sites,
 # so concentrating beats spreading over all 1 057 load buses.
 siting_buses = 100
+# Blocks left out of scenario runs ([scenario].label other than "2024"), in the
+# market chain and in the mid-term SDDP alike.  2035 configs set ["waste"]
+# (scripts/make_run_config.jl SCENARIO_ON): the waste block is ENTSO-E's 2024
+# Biomass + Waste, the same fleet as EMPIRE's Bio and Waste units, which the
+# scenario already carries (code review 29 Nov 2026, R7-2/C7).
+scenario_skip_blocks = []
 
 # Per-day block sizes [MW], overriding the defaults above.
 [chp.by_date."2024-07-08"]

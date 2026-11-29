@@ -570,11 +570,15 @@ end
 const CHP_SPEC = (("gas",       "Gas",     "CHP"),
                   ("waste",     "Biomass", "CHP_Waste"),
                   ("minihydro", "Hydro",   "mini_hydro"))
+# [chp].scenario_skip_blocks: blocks a scenario run leaves out (2035: "waste",
+# whose fleet EMPIRE's Bio and Waste units already carry).
+const CHP_SCEN_SKIP = String.(get(CHP_CFG, "scenario_skip_blocks", String[]))
 function chp_blocks_for(date_str)
     CHP_ENABLED || return nothing
     day = get(CHP_BY_DATE, String(date_str), Dict{String,Any}())
     blocks = NamedTuple[]
     for (key, fuel, tech) in CHP_SPEC
+        SCEN_ACTIVE && key in CHP_SCEN_SKIP && continue
         mw = SCEN_ACTIVE ?
             get(CHP_BY_MONTH, (month(Date(String(date_str))), key * "_mw"),
                 Float64(get(CHP_CFG, key * "_mw", 0.0))) :

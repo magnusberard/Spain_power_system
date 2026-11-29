@@ -1077,6 +1077,9 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
                 "pmin"         => -p_pu,
                 "pg"           => da_pu !== nothing ? clamp(da_pu, -p_pu, p_pu) : 0.0,
                 "qmax"         => p_pu,   "qmin" => -p_pu,
+                # Inverter rating: P² + Q² ≤ S², S = rated power (was ±rated Q at any output, review 29 Nov C5-N1).
+                # A connected inverter may still give Q at 0 MW, so batteries stay outside q_requires_online.
+                "smax"         => p_pu,
                 "qg"           => 0.0,
                 "vg"           => 1.0,
                 "mbase"        => BASEMVA,

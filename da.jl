@@ -45,6 +45,13 @@ using JuMP
 # SPAIN_IIS=1 (debugging only): name the main variables and constraints, and when a
 # stage is infeasible ask the solver for the conflicting set (IIS) and print it.
 const IIS_DEBUG = get(ENV, "SPAIN_IIS", "") == "1"
+# [bess] each battery's charge change per hour (pu-h, discharge leg / eta - charge leg * eta) as
+# a solved gate left it, keyed by that gate's own per-hour schedule Dict (solve_da's sched[h],
+# passed on by reference as the next gate's prev_sched / CID's committed hours). A later gate
+# freezes the hour at this change instead of rebuilding it from the net set-point, which hides
+# energy burned by charging and discharging in one hour. Emptied at each day's DA (only needed
+# within a day: ID2 → ID3 → CID gates → BAL).
+const BESS_DRAW = IdDict{Any,Dict{String,Float64}}()
 function iis_dump(model; max_lines = 80)
     try
         JuMP.compute_conflict!(model)
@@ -69,7 +76,8 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
                   foreign = nothing,
                   hydro_budget_mwh::Union{Nothing,Float64} = nothing,
                   uc = nothing,
-                  uc_bounds = nothing)
+                  uc_bounds = nothing,
+                  sec_limits = nothing)
     H     = length(nets)
     # Net indices (1-based) whose generation is tradable at this gate.  Hours not
     # in `free` are frozen at the previous gate's schedule (`prev_sched`, MW): they
@@ -207,7 +215,11 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
     # nameplate whenever the water value undercuts gas.  A cap rather than an
     # equality: the day may still use less water if it is not economic.
     if hydro_budget_mwh !== nothing && !isempty(reservoir_gen_ids)
-        JuMP.@constraint(model, total_hydro_puh <= hydro_budget_mwh / BASEMVA)
+        # with frozen hours their fixed water use comes from an earlier gate at its own tolerance:
+        # a round-off slack (1e-6 of the budget, at least 5e-5 pu-h = 5 kWh), none in the DA
+        b_puh = hydro_budget_mwh / BASEMVA
+        b_tol = length(free) < H ? max(1e-6 * abs(b_puh), 5e-5) : 0.0
+        JuMP.@constraint(model, total_hydro_puh <= b_puh + b_tol)
     end
 
     θ_ref = isempty(cuts) ? 0.0 : maximum(c.b + c.a1 * v_es_0 for c in cuts)
@@ -230,7 +242,10 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
     # non-negative discharge/charge legs so the loss is charged to the
     # reservoir: drawdown_h = p_dis_h/η_d − p_chg_h·η_c with η_d = η_c = √η_rt.
     # Running both legs at once always drains the reservoir on net, so the LP
-    # never does it and no complementarity constraint is needed.  Lossless units
+    # avoids it and no complementarity constraint is needed - except where it is
+    # the cheapest way to shed stored energy (e.g. phase I's security limits pin a
+    # battery's output); the net set-point then hides that loss, so a later gate
+    # takes a frozen hour's charge change from BESS_DRAW (see below).  Lossless units
     # (the EMPIRE BESS) keep the original single-variable form, leaving the 2035
     # scenario LPs unchanged.
     # [bess] (data_preparation.jl, set_bess_params!) gives the BESS a round-trip
@@ -238,6 +253,8 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
     # (wear_eur_mwh, on the discharge leg only) and a usable range
     # soc_min…soc_max of energy_mwh (each day still starts and ends half full).
     wear_cost = JuMP.AffExpr(0.0)
+    bess_draw_expr = Dict{String,Vector{JuMP.AffExpr}}()   # [bess] charge change per hour (pu-h), → BESS_DRAW
+    n_draw_missing = 0                                     # frozen battery hours rebuilt from the net set-point
     for (_, g) in nets[1].gens
         haskey(g, "energy_mwh") || continue
         name   = g["name"]                        # stable across hours (unlike key k)
@@ -259,17 +276,29 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
             # power limit is enforced on pg itself, which the legs must equal.
             p_nom = Float64(get(g, "installed_mw", 0.0)) / BASEMVA
             draw  = JuMP.AffExpr[]
-            # [bess] batteries in a frozen hour (ID3 hours 0–11, past CID gates): the
-            # output is fixed, so its charge-level change is a number, not legs; legs
-            # bounded by nameplate made the gate infeasible by solver round-off when a
-            # 2-h battery was frozen at full power (NECP, ID3 13 May 2024). Pumped
-            # hydro keeps the legs (unchanged LPs).
+            # [bess] batteries in a frozen hour (ID3 hours 0–11, past CID gates): the output
+            # is fixed, so its charge-level change is a number, not legs (legs bounded by
+            # nameplate made the gate infeasible by solver round-off when a 2-h battery was
+            # frozen at full power, NECP ID3 13 May 2024; legs with a slack made NECP's CID
+            # numerically infeasible, 11 Mar 2024, 926 mostly kW-scale batteries). The number
+            # is the previous gate's own change (BESS_DRAW, recorded with its schedule), which
+            # includes energy burned by charging and discharging in one hour: rebuilt from the
+            # net set-point alone it left BESS_ES01113 0.26 MWh above full in ID3 2 Jan 2024
+            # (2035 Trinity, phase I's limits in ID2). Without a record: the net rebuild.
+            # Pumped hydro keeps the legs (unchanged LPs).
             bess_cfg = haskey(g, "wear_eur_mwh")
             for j in 1:H
                 vj = pg_by_name[(j, name)]
                 if bess_cfg && !(j in free) && JuMP.is_fixed(vj)
-                    x = clamp(JuMP.fix_value(vj), -p_nom, p_nom)
-                    push!(draw, JuMP.AffExpr(x > 0 ? x / eta : x * eta))
+                    ps = prev_sched === nothing ? nothing : get(prev_sched, j, nothing)
+                    rec = ps === nothing ? nothing : get(BESS_DRAW, ps, nothing)
+                    d = rec === nothing ? nothing : get(rec, name, nothing)
+                    if d === nothing
+                        x = clamp(JuMP.fix_value(vj), -p_nom, p_nom)
+                        d = x > 0 ? x / eta : x * eta
+                        n_draw_missing += 1
+                    end
+                    push!(draw, JuMP.AffExpr(d))
                     continue
                 end
                 dis = JuMP.@variable(model, lower_bound = 0.0, upper_bound = p_nom)
@@ -282,10 +311,15 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
                 push!(draw, dis / eta - chg * eta)
                 wear > 0 && JuMP.add_to_expression!(wear_cost, wear * BASEMVA, dis)
             end
+            bess_cfg && (bess_draw_expr[name] = draw)
         end
         # batteries in a gate with frozen hours: a hair of slack on the charge limits
-        # for their round-off (none when every hour is free, e.g. the DA)
-        tol = haskey(g, "wear_eur_mwh") && length(free) < H ? 1e-6 * e_puh : 0.0
+        # for their round-off (none when every hour is free, e.g. the DA). The round-off of
+        # the frozen set-points is absolute (solver tolerance ~1e-6 pu per hour), so the slack
+        # has an absolute floor of 5e-5 pu-h (5 kWh, > 24 hours x 1e-6): a relative 1e-6 x size
+        # was ~0 for the kW-scale batteries the 2035 siting leaves (NECP: 252 under 10 kW), and
+        # ID3 17 Mar 2024 (NECP Active) failed on a 2-kWh battery 1e-6 pu-h outside its range.
+        tol = haskey(g, "wear_eur_mwh") && length(free) < H ? max(1e-6 * e_puh, 5e-5) : 0.0
         for h in 1:H
             socc = JuMP.@constraint(model, s_lo - tol <= soc0 - sum(draw[j] for j in 1:h) <= s_hi + tol)
             IIS_DEBUG && JuMP.set_name(socc, "soc[$h,$name]")
@@ -293,6 +327,8 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
         endc = JuMP.@constraint(model, sum(draw) == 0.0)
         IIS_DEBUG && JuMP.set_name(endc, "end_half_full[$name]")
     end
+    n_draw_missing > 0 &&
+        println("    bess: $n_draw_missing frozen battery hour(s) without the previous gate's charge change - rebuilt from the net set-point")
 
     # ── Thermal ramp limits ───────────────────────────────────────────────────
     # |pg[h] − pg[h−1]| ≤ ramp_mw_per_h for every unit carrying the field
@@ -320,6 +356,9 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
                 p_now  = get(pg_by_name, (h, name),     nothing)
                 p_prev = get(pg_by_name, (h - 1, name), nothing)
                 (p_now === nothing || p_prev === nothing) && continue
+                # two frozen hours: both outputs are fixed numbers from earlier gates, so the ramp
+                # only re-checks them, at this solver's tolerance (round-off could tip it over)
+                (h in free || h - 1 in free) || continue
                 JuMP.@constraint(model, -r_puh <= p_now - p_prev <= r_puh)
             end
         end
@@ -439,6 +478,32 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
             end
         end
     end
+    # `sec_limits` : (h, unit_id) ⇒ (lower MW, upper MW), NaN = none — REE's security limits on
+    # phase I/II's changes for the gates after the DA ([redispatch.phase1].security_limits, in_chain):
+    # a unit phase I turned down cannot sell back above its post-phase-I output, a unit it raised
+    # cannot sell below it.  Where a limit lies beyond what this gate allows (below a unit's floor in
+    # the market — e.g. hydro, whose market minimum is above what phase I's grid model allows — or below a
+    # committed unit's minimum load; above the available capacity), the unit is held at that edge
+    # instead: as close to the limit as the gate allows, never infeasible.
+    if sec_limits !== nothing
+        for ((h, name), (lo, hi)) in sec_limits
+            h in free || continue
+            p = get(pg_by_name, (h, name), nothing)
+            p === nothing && continue
+            ub = JuMP.has_upper_bound(p) ? JuMP.upper_bound(p) : Inf
+            lb = JuMP.has_lower_bound(p) ? JuMP.lower_bound(p) : -Inf
+            if !isnan(hi)
+                # a unit with on/off decisions may be forced on (prev_on): never below its minimum load
+                ml = haskey(uc_on, (h, name)) ? Float64(uc.units[name].min_load) * ub : -Inf
+                hp = max(hi / BASEMVA, lb, ml)
+                hp < ub && JuMP.set_upper_bound(p, hp)
+            end
+            if !isnan(lo)
+                lp = min(lo / BASEMVA, ub)
+                lp > lb && JuMP.set_lower_bound(p, lp)
+            end
+        end
+    end
 
     # Primary objective: linear generation cost (reservoir cost is 0 here) + future
     # cost (+ the foreign zones' dispatch cost in the 4-zone clearing) (+ CCGT
@@ -492,7 +557,14 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
             on_v = Dict(k => JuMP.value(v) > 0.5 for (k, v) in uc_on)
             st_v = Dict(k => JuMP.value(v) > 0.5 for (k, v) in uc_start)
             sc   = JuMP.value(start_cost_expr)
-            JuMP.fix_discrete_variables(model)
+            # each binary fixed at its ROUNDED value: fix_discrete_variables fixed the raw MIP value,
+            # which Gurobi may return up to IntFeasTol (1e-5) off 0/1, and on = -9.1e-7 made
+            # pg <= pmax*on < 0 <= pg infeasible (2035 NECP Active, ID3 25 Sep 2024, IIS)
+            disc = [(v, round(JuMP.value(v))) for v in JuMP.all_variables(model) if JuMP.is_binary(v) || JuMP.is_integer(v)]
+            for (v, x) in disc
+                JuMP.is_binary(v) ? JuMP.unset_binary(v) : JuMP.unset_integer(v)
+                JuMP.fix(v, x; force = true)
+            end
             JuMP.optimize!(model)
             status = string(JuMP.termination_status(model))
             IIS_DEBUG && status in ("INFEASIBLE", "INFEASIBLE_OR_UNBOUNDED") && iis_dump(model)
@@ -545,6 +617,8 @@ function solve_da(nets, reservoir_gen_ids::Vector{Int}, cuts, v_es_0::Float64, o
                 d[g["name"]] = JuMP.value(pg[(h, k)]) * BASEMVA
             end
             sched[h] = d
+            isempty(bess_draw_expr) ||
+                (BESS_DRAW[d] = Dict(name => JuMP.value(ex[h]) for (name, ex) in bess_draw_expr))
         end
         if foreign !== nothing
             # Cleared exchange (MW, import into ES positive) and zonal prices.

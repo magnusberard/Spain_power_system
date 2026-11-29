@@ -272,13 +272,17 @@ def detect_trading_features(rdir):
 
 
 def phase1_in_chain(rdir):
-    """True if the run's redispatch phase I ran inside the market chain ([redispatch.phase1].in_chain)."""
+    """True if the run's redispatch phase I ran inside the market chain ([redispatch.phase1].in_chain), or if real time
+    was replayed on such a run (replay_saved, 10 Nov 2026: in_chain is off in the replay's config, but phase I's changes
+    are in bal_dispatch.csv all the same; without this the overall redispatch left phase I out, 5.6 instead of 14.3 TWh
+    up in y24rule_rt). Same rule as redispatch_realism/settle.py."""
     import tomllib
     path = next((p for p in (rdir / "config_used_market.toml", rdir / "config_used.toml") if p.exists()), None)
     if path is None:
         return False
     c = tomllib.loads(path.read_text(encoding="utf-8"))
-    return bool(c.get("redispatch", {}).get("phase1", {}).get("in_chain", False))
+    p1 = c.get("redispatch", {}).get("phase1", {})
+    return bool(p1.get("in_chain", False)) or bool(p1.get("replay_saved", False))
 
 
 def read_run_info(rdir, args, hours, status):
@@ -374,7 +378,13 @@ def traded_volume(rdir, hours):
     each unit of the market schedule (load shedding included) and the consumers (minus the stage's
     load forecast). The balance makes the changes from the previous stage sum to zero, so what is
     sold (positions up) equals what is bought (positions down); the sold side is reported. ID3 only
-    trades hours 12-23. Returns None for runs without the intraday schedules."""
+    trades hours 12-23: in hours 0-11 it carries ID2's positions (the model keeps ID2's schedule there
+    and CID's forecast in those hours is blended on ID2's, participation.jl), so CID is measured from
+    ID2 in hours 0-11. With phase I in the chain (phase1_in_chain), ID2 starts from the DA schedule plus
+    phase I/II's changes (REE's PDVP, rd_phase1.csv), not from da_dispatch.csv: phase I is redispatch,
+    not trading (11 Nov 2026: it was 31 of the 39 GWh/day "traded" in ID2 in the 2024 Passive run).
+    rd_phase1.csv leaves out changes below 0.5 MW, so those still count in ID2. Returns None for runs
+    without the intraday schedules."""
     stages = [("DA", "da"), ("ID2", "id2"), ("ID3", "id3"), ("CID", "cid")]
     if not all((rdir / f"{f}_{k}.csv").exists() for _, f in stages for k in ("dispatch", "profiles")):
         return None
@@ -383,6 +393,7 @@ def traded_volume(rdir, hours):
         ids = ch[(ch.date == ch.date.iloc[0]) & (ch.hour == ch.hour.iloc[0])].gen_id.tolist()
         break
     mid = {g: i for i, g in enumerate(ids)}
+    morning = np.arange(hours.H) % 24 < 12
     traded, prev = {}, None
     for name, f in stages:
         _, pos, seen = stream_dispatch(rdir / f"{f}_dispatch.csv", "gen_id", hours, mid, len(ids))
@@ -392,6 +403,24 @@ def traded_volume(rdir, hours):
         load[hours.of(prof)] = prof.load_mw.to_numpy()
         pos = np.vstack([pos, -np.nan_to_num(load)])
         ok = seen & np.isfinite(load)
+        if name == "ID3":
+            pos[:, morning], ok[morning] = prev[0][:, morning], prev[1][morning]
+        if name == "DA" and phase1_in_chain(rdir) and (rdir / "rd_phase1.csv").exists():
+            for ch in pd.read_csv(rdir / "rd_phase1.csv", chunksize=CHUNK, usecols=["date", "hour", "unit", "da_mw", "phase1_mw"]):
+                ch = ch[ch.date.isin(hours.day_i)]
+                ui = ch.unit.map(mid)
+                m = ui.notna().to_numpy()
+                np.add.at(pos, (ui.to_numpy()[m].astype(int), hours.of(ch)[m]), (ch.phase1_mw - ch.da_mw).to_numpy()[m])
+            # with [redispatch.phase1].ac_check the rows also hold the AC check's own changes, made after the
+            # markets (rd_phase1_ac.csv; real time's anchor): take them out, ID2 started from the DC part only
+            # (2024 Passive: the AC check's +123 MW/h, mostly losses, looked like a surplus ID2 removed)
+            if (rdir / "rd_phase1_ac.csv").exists():
+                for ch in pd.read_csv(rdir / "rd_phase1_ac.csv", chunksize=CHUNK, usecols=["date", "hour", "unit", "ac_mw"]):
+                    ch = ch[ch.date.isin(hours.day_i)]
+                    ui = ch.unit.map(mid)
+                    m = ui.notna().to_numpy()
+                    np.add.at(pos, (ui.to_numpy()[m].astype(int), hours.of(ch)[m]), -ch.ac_mw.to_numpy()[m])
+            print("  traded volume: ID2 measured from the DA schedule plus phase I's DC part (in the chain)")
         if prev is not None:
             sold = np.clip(pos - prev[0], 0, None).sum(axis=0)
             ok_both = ok & prev[1]
@@ -455,9 +484,20 @@ def corridors(rdir):
 def line_loading(rdir, hours, corr_of, n):
     """Highest loading (%) per corridor and hour; 255 = no result (failed AC hour)."""
     load = np.full((n, hours.H), -1.0)
+    skipped = 0
     for ch in pd.read_csv(rdir / "branch_flows.csv", chunksize=CHUNK, usecols=["date", "hour", "branch_name", "loading_pct"]):
         ch = ch[ch.date.isin(hours.day_i)]
-        np.maximum.at(load, (ch.branch_name.map(corr_of).to_numpy(), hours.of(ch)), ch.loading_pct.to_numpy())
+        # a malformed line (a row cut in two when the file was written; seen once in y24pas, week of 12 Feb
+        # 2024) is skipped and counted instead of stopping the whole package
+        hr = pd.to_numeric(ch.hour, errors="coerce")
+        ci = ch.branch_name.map(corr_of)
+        lp = pd.to_numeric(ch.loading_pct, errors="coerce")
+        ok = hr.notna() & (hr == hr.round()) & (hr >= 0) & (hr < 24) & ci.notna() & lp.notna()
+        skipped += int((~ok).sum())
+        ch = ch[ok].assign(hour=hr[ok].astype(int))
+        np.maximum.at(load, (ci[ok].astype(int).to_numpy(), hours.of(ch)), lp[ok].to_numpy())
+    if skipped:
+        print(f"  branch_flows.csv: {skipped} malformed row(s) skipped")
     return np.where(load >= 0, np.clip(np.rint(load), 0, 254), 255).astype(np.uint8)
 
 
@@ -647,6 +687,13 @@ def build(rdir, runs_repo, args):
         sel = types == ty
         redispatch["up_by"][ty] = r1(np.where(okh, np.clip(dlt[sel], 0, None).sum(axis=0), np.nan))
         redispatch["down_by"][ty] = r1(np.where(okh, np.clip(-dlt[sel], 0, None).sum(axis=0), np.nan))
+    # REE-way runs: phase I/II and real time apart, each as REE's extra cost over the market (P.O. 14.4), for the
+    # viewer's per-phase charts and costs (redispatch_realism/rd_phases.py, 6 Nov 2026)
+    if (rdir / "rd_phase1_summary.csv").exists():
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "redispatch_realism"))
+        from rd_phases import phase_frames, phase_series
+        redispatch["phases"] = phase_series(*phase_frames(rdir), hours)
+        print(f"  redispatch by phase: {', '.join(redispatch['phases'])}")
 
     # plant map groups: units of one fuel at one substation
     bus = pd.read_csv(MODEL_REPO / "Data/Bus_Data.csv", encoding="utf-8-sig").set_index("bus_id")

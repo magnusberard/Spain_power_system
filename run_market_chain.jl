@@ -55,6 +55,10 @@ include("fuel_prices.jl")
 include("markup.jl")
 include("participation.jl")
 include("unit_commitment.jl")
+include("redispatch_startups.jl")
+include("redispatch_reserve.jl")
+include("redispatch_objective.jl")
+include("redispatch_phase1.jl")
 include("crossborder.jl")
 include("da.jl")
 include("empire_scenario.jl")
@@ -303,9 +307,24 @@ const VOLTAGE_BAND       = Float64(get(get(cfg, "network", Dict()), "voltage_ban
 const GEN_BUS_VCTRL = get(get(cfg, "network", Dict()), "gen_bus_voltage_control", false)
 const GEN_BUS_VMIN  = Float64(get(get(cfg, "network", Dict()), "gen_bus_vmin", 0.98))
 const GEN_BUS_VMAX  = Float64(get(get(cfg, "network", Dict()), "gen_bus_vmax", 1.03))
+# [network].voltage_limits_by_kv: REE's band per voltage level (empty = off)
+const VOLT_LIMITS_KV = let t = get(get(cfg, "network", Dict()), "voltage_limits_by_kv", Dict())
+    isempty(t) ? nothing : Dict(parse(Float64, String(k)) => (Float64(v[1]), Float64(v[2])) for (k, v) in t)
+end
+const VOLT_LIMITS_SCOPE = String(get(get(cfg, "network", Dict()), "voltage_limits_scope", "generator"))
+VOLT_LIMITS_SCOPE ∈ ("generator", "all") ||
+    error("config.toml: [network].voltage_limits_scope must be \"generator\" or \"all\"")
 
 const REACTORS_ENABLED   = get(get(cfg, "reactors", Dict()), "enabled", true)
 const REACTOR_PCT        = Float64(get(get(cfg, "reactors", Dict()), "in_service_pct", 100.0))
+# [reactors].switchable: the AC stage chooses how much of each bus's reactor to connect
+const REACTOR_SWITCHABLE = Bool(get(get(cfg, "reactors", Dict()), "switchable", false))
+RES_CONNECTION_MVAR[]    = Float64(get(get(cfg, "reactors", Dict()), "res_connection_mvar", 0.0))
+DEDUP_AB_LINES[]         = Bool(get(get(cfg, "network", Dict()), "dedup_ab_lines", false))
+SYNC_Q_FRAC[]            = Float64(get(get(cfg, "generators", Dict()), "sync_q_frac", 0.0))
+DOWN_ONLY[]              = Set(String.(get(get(cfg, "redispatch", Dict()), "down_only", String[])))
+DOWN_ONLY_MIN_FRAC[]     = Float64(get(get(cfg, "redispatch", Dict()), "down_only_min_frac", 0.5))
+BOTH_WAYS[]              = Set(String.(get(get(cfg, "redispatch", Dict()), "both_ways", String[])))
 
 const LOAD_PF            = Float64(get(get(cfg, "load", Dict()), "power_factor", 1.0))
 
@@ -458,6 +477,7 @@ const UC_COMMIT = Dict{Tuple{String,Int},Dict{String,Tuple{Bool,Float64}}}()
 # The starting state (carry-over) each day's DA used, so ID2/ID3 of the same day
 # start from it too (UC_STATE already holds that day's end by then).
 const UC_INIT_FOR_DAY = Dict{String,Any}()
+const UC_PHASE1_RULES = Dict{String,Any}()   # date ⇒ unit ⇒ (min_up, min_down, init_on, init_down), DA unit list
 # (h_idx, unit) ⇒ on, from the latest committing gate of this day (intraday starts).
 function uc_prev_on_for(date_str, day_ts)
     on = Dict{Tuple{Int,String},Bool}()
@@ -468,8 +488,48 @@ function uc_prev_on_for(date_str, day_ts)
     end
     return on
 end
+# (h_idx, unit) ⇒ (lower, upper) MW: phase I's security limits for the gates after the DA
+# ([redispatch.phase1].security_limits, in_chain only; redispatch_phase1.jl, RD_PHASE1_LIMITS)
+function phase1_limits_for(date_str, day_ts)
+    (RD_PHASE1_IN_CHAIN && RD_STARTUPS.phase1.security_limits) || return nothing
+    b = Dict{Tuple{Int,String},Tuple{Float64,Float64}}()
+    for (h_idx, ts) in enumerate(eachrow(day_ts))
+        for (name, v) in get(RD_PHASE1_LIMITS, (String(date_str), ts.hour), Dict{String,Tuple{Float64,Float64}}())
+            b[(h_idx, name)] = v
+        end
+    end
+    return isempty(b) ? nothing : b
+end
+# A gate after the DA that phase I's security limits make infeasible, or make shed load, is cleared again
+# without them (logged; grep "cleared without"): one inconsistent limit cannot stop a year run, and REE does
+# not cut demand to keep a phase I/II change (11 Dec 2024: 14.7 GWh shed with the limits, run 4 3.4 GWh).
+const SEC_LIMITS_DROPPED = Tuple{String,String}[]
+gate_ok(r) = r.status ∈ ("OPTIMAL", "LOCALLY_SOLVED")
+function shed_mwh(r)                                    # load shed (SLACK, LS_*) in a gate's schedule
+    s = 0.0
+    for sch in (r.sched isa AbstractDict ? values(r.sched) : r.sched), (name, mw) in sch
+        (startswith(name, "SLACK") || startswith(name, "LS_")) && mw > 0 && (s += mw)
+    end
+    return s
+end
+function sec_limits_fallback(solve_limited, solve_free, lims, label, date_str)
+    r = solve_limited()
+    lims === nothing && return r
+    if !gate_ok(r)
+        @printf "    WARNING %s %s: %s with phase I's security limits - cleared without them\n" label date_str r.status
+        push!(SEC_LIMITS_DROPPED, (String(date_str), String(label)))
+        return solve_free()
+    end
+    s = shed_mwh(r)
+    s > 1.0 || return r
+    f = solve_free()
+    (gate_ok(f) && shed_mwh(f) < s - 1.0) || return r
+    @printf "    WARNING %s %s: %.0f MWh shed with phase I's security limits, %.0f without - cleared without them\n" label date_str s shed_mwh(f)
+    push!(SEC_LIMITS_DROPPED, (String(date_str), String(label)))
+    return f
+end
 function uc_bounds_for(date_str, day_ts)
-    UC_CFG === nothing && return nothing
+    UC_CFG === nothing && !RD_PHASE1_IN_CHAIN && return nothing    # in_chain: phase I's units stay on
     b = Dict{Tuple{Int,String},Tuple{Bool,Float64}}()
     for (h_idx, ts) in enumerate(eachrow(day_ts))
         for (name, v) in get(UC_COMMIT, (String(date_str), ts.hour), Dict{String,Tuple{Bool,Float64}}())
@@ -571,6 +631,7 @@ const BAL_ENABLED = get(get(cfg, "balancing",  Dict()), "enabled", true)
 # forecast update the intraday stages trade, and which units may balance.
 const PARTICIPATION = load_participation(cfg)
 const PARTICIPATION_ON = participation_active(PARTICIPATION)
+include("passive_hold.jl")      # [participation].hold_when_passive: all-zero stages keep the previous schedule
 const BAL_ELIGIBLE = [String(x) for x in get(get(cfg, "balancing", Dict()), "eligible", String[])]
 @printf "Participation  : %s
 " (PARTICIPATION_ON ?
@@ -603,6 +664,35 @@ const RD_PM_TYPE   = RD_PF_MODEL == "DC" ? PowerModels.DCPPowerModel : PowerMode
 # prepare_network's frozen_fuels keyword / is_fuel_frozen for the matching rule.
 const RD_FROZEN_FUELS = String.(get(get(cfg, "redispatch", Dict()), "frozen_fuels",
                                      ["Nuclear", "Biomass", "Coal"]))
+# [redispatch].loss_share: the share of the domestic load that is transmission
+# losses.  OMIE demand is bought at power-plant busbars, losses included (loss
+# coefficients, Orden ITC/3353/2010), and the AC load flow adds the grid losses
+# again — so the redispatch counted them twice and reported them as energy turned
+# up.  The redispatch load is scaled by (1 − loss_share); 0.0 = off (as before).
+# redispatch_realism/settle.py prints a run's own share (Σ losses / Σ load).
+const RD_LOSS_SHARE = Float64(get(get(cfg, "redispatch", Dict()), "loss_share", 0.0))
+0.0 <= RD_LOSS_SHARE < 0.2 ||
+    error("config.toml: [redispatch].loss_share must be in [0, 0.2)")
+rd_load_mw(domestic_mw) = domestic_mw * (1.0 - RD_LOSS_SHARE)
+# [redispatch].q_requires_online (step RD3): reactive power only from equipment
+# that is running — synchronous units the anchor schedule leaves off, and load
+# shedding that sheds nothing, give none.  See prepare_network.  false = off.
+const RD_Q_ONLINE      = Bool(get(get(cfg, "redispatch", Dict()), "q_requires_online", false))
+const RD_Q_ONLINE_FRAC = Float64(get(get(cfg, "redispatch", Dict()), "q_online_min_frac", 0.01))
+const RD_Q_CONDENSER   = String.(get(get(cfg, "redispatch", Dict()), "q_condenser_ok", String[]))
+# [redispatch.startups] (step RD9): start offline units at minimum load where
+# reactive power is missing (redispatch_startups.jl).  nothing = off.
+const RD_STARTUPS = load_rd_startups(cfg)
+# [redispatch.mustrun].realtime = false: REE's voltage zones (RD5) only in phase I, not in real time.
+# Since step C handles voltage in phase I, as REE does (its real-time voltage redispatch was 0.3 GWh on
+# 2–8 Dec 2024), zone starts in real time are a modelling error (25 Oct: 92 night-time starts a week).
+const RD_MUSTRUN_RT = Bool(get(get(get(cfg, "redispatch", Dict()), "mustrun", Dict()), "realtime", true))
+const RD_STARTUPS_RT = (RD_STARTUPS === nothing || RD_MUSTRUN_RT) ? RD_STARTUPS : merge(RD_STARTUPS, (mustrun = nothing,))
+# objective = "ree" (steps RD10/RD11): REE's cost rule with pay-as-bid prices and
+# storage at its opportunity cost (redispatch_objective.jl, [redispatch.bids]).
+const RD_BIDS = RD_OBJECTIVE == "ree" ? load_rd_bids(cfg) : nothing
+# [redispatch.hydro_budget] (RD13): the redispatch may not add hydro energy to a unit's day
+const RD_HYDRO_BUDGET = load_rd_hydro_budget(cfg)
 
 # ── Standalone load-flow / single-hour options ───────────────────────────────
 # [redispatch].from_saved: run ONLY the network load flow (redispatch), reading
@@ -616,6 +706,17 @@ const RD_FROM_SAVED_ACTIVE = RD_FROM_SAVED != ""
 const RUN_MARKET           = !RD_FROM_SAVED_ACTIVE
 RD_FROM_SAVED ∈ ("", "DA", "ID2", "ID3", "CID", "BAL") ||
     error("config.toml: [redispatch].from_saved must be \"\" or one of DA/ID2/ID3/CID/BAL")
+# [redispatch.phase1].in_chain (RD8): phase I/II between each day's DA and ID2
+# (redispatch_phase1.jl, phase1_in_chain!).  Needs the market stages to run.
+const RD_PHASE1_IN_CHAIN = RD_ENABLED && RD_STARTUPS !== nothing && RD_STARTUPS.phase1 !== nothing &&
+                           RD_STARTUPS.phase1.in_chain
+RD_PHASE1_IN_CHAIN && !RUN_MARKET &&
+    error("config.toml: [redispatch.phase1].in_chain = true needs the market stages (from_saved = \"\")")
+# in_chain + ac_check (level 1, 26 Oct): phase I's unit commitment (DC) runs between DA and ID2, so the
+# intraday markets trade from its schedule; the AC check runs after the markets on that schedule, and
+# only its own changes are added to real time's anchor (phase1_anchor, rd_phase1_ac.csv).
+RD_PHASE1_IN_CHAIN && RD_STARTUPS.phase1.ac_check && DIAGNOSTIC_OUTPUT &&
+    error("config.toml: in_chain with ac_check needs the full DA schedule after the markets (diagnostic_output = false)")
 
 # [redispatch].only: restrict the load flow to a single delivery hour (or day).
 # "" = every hour of every TARGET_DAY.  "2024-07-08 14" = that date+hour only.
@@ -644,12 +745,18 @@ RD_ONLY_HOUR !== nothing && RD_WATER_VALUE == "piecewise" &&
     error("config.toml: [redispatch].only with a single hour needs water_value=\"constant\" (piecewise couples all 24 h)")
 RD_WATER_VALUE ∈ ("constant", "piecewise") ||
     error("config.toml: [redispatch].water_value must be \"constant\" or \"piecewise\"")
-RD_OBJECTIVE ∈ ("quadratic", "cost_weighted") ||
-    error("config.toml: [redispatch].objective must be \"quadratic\" or \"cost_weighted\"")
+RD_OBJECTIVE ∈ ("quadratic", "cost_weighted", "ree") ||
+    error("config.toml: [redispatch].objective must be \"quadratic\", \"cost_weighted\" or \"ree\"")
+RD_OBJECTIVE == "ree" && RD_WATER_VALUE != "constant" &&
+    error("config.toml: [redispatch].objective = \"ree\" needs water_value = \"constant\"")
+RD_BIDS !== nothing && RD_BIDS.down_refund ∉ ("da", "bid", "bid_da") &&
+    error("config.toml: [redispatch.bids].down_refund must be \"da\", \"bid\" or \"bid_da\"")
 RD_XB_SPLIT ∈ ("fixed", "country_total") ||
     error("config.toml: [redispatch].crossborder_split must be \"fixed\" or \"country_total\"")
 RD_PF_MODEL ∈ ("AC", "DC") ||
     error("config.toml: [redispatch].power_flow must be \"AC\" or \"DC\"")
+RD_STARTUPS !== nothing && !(RD_Q_ONLINE && RD_PF_MODEL == "AC" && RD_WATER_VALUE == "constant") &&
+    error("config.toml: [redispatch.startups] and [redispatch.mustrun] need q_requires_online = true, power_flow = \"AC\" and water_value = \"constant\"")
 DIAGNOSTIC_OUTPUT && !RUN_MARKET &&
     error("config.toml: diagnostic_output requires from_saved=\"\" so schedules can be released gate by gate")
 DIAGNOSTIC_OUTPUT && !RD_ENABLED &&
@@ -675,6 +782,18 @@ DIAGNOSTIC_OUTPUT &&
     println("                 diagnostic output: hourly summary + one peak row per branch (bulk dispatch/bus CSVs disabled)")
 RD_FROM_SAVED_ACTIVE &&
     @printf "                 standalone load flow: market stages skipped, anchor read from %s_dispatch.csv in the results folder\n" lowercase(RD_FROM_SAVED)
+RD_ENABLED && RD_LOSS_SHARE > 0 &&
+    @printf "                 load scaled by (1 − %.4f): losses already in the OMIE demand\n" RD_LOSS_SHARE
+RD_ENABLED && RD_Q_ONLINE &&
+    @printf "                 reactive power only from running units (online above %.0f %% of installed)\n" 100 * RD_Q_ONLINE_FRAC
+RD_ENABLED && RD_STARTUPS !== nothing && RD_STARTUPS.startups &&
+    @printf "                 voltage start-ups: up to %d per hour, within %d branches of the need\n" RD_STARTUPS.max_rounds RD_STARTUPS.max_hops
+RD_ENABLED && RD_STARTUPS !== nothing && RD_STARTUPS.mustrun !== nothing &&
+    @printf "                 must-run by voltage zone: %d zones (REE 2024, I90)\n" length(RD_STARTUPS.mustrun.members)
+RD_ENABLED && RD_STARTUPS !== nothing && RD_STARTUPS.phase1 !== nothing &&
+    println("                 phase I/II: daily DC unit commitment on the day-ahead schedule, before the real-time AC stage")
+RD_ENABLED && RD_STARTUPS !== nothing && RD_STARTUPS.reserve !== nothing &&
+    @printf "                 upward reserve in the redispatch: REE's aFRR band × %.2f + %.0f MW\n" RD_STARTUPS.reserve.scale RD_STARTUPS.reserve.extra_mw
 RD_ONLY != "" &&
     @printf "                 restricted to: %s\n" RD_ONLY
 
@@ -886,6 +1005,23 @@ else
     hourly_cid = DataFrame(hourly_cid_rows); sort!(hourly_cid, [:date, :hour])
     hourly_bal = DataFrame(hourly_bal_rows); sort!(hourly_bal, [:date, :hour])
     PUMPING === nothing || remove_pumping!(PUMPING, hourly_da, hourly_id2, hourly_id3, hourly_cid, hourly_bal)
+end
+
+# From the final DA profiles (both paths, 2024 after its pumping is taken out, as da_profiles.csv):
+# [redispatch.mustrun].rule_file: the zone needs from the zone rule and this run's own DA demand (2024 and 2035)
+if RD_STARTUPS !== nothing && RD_STARTUPS.mustrun !== nothing && RD_STARTUPS.mustrun.rule !== nothing
+    let nz = sum(rd_mustrun_from_rule!(RD_STARTUPS.mustrun, string(r.date), Int(r.hour), Float64(r.load_mw)) for r in eachrow(hourly_da); init = 0),
+        nu = sum(sum(last, v) for v in values(RD_STARTUPS.mustrun.need); init = 0)
+        @printf "Zone rule      : %d zone-hours with a need in %d hours (%.1f units required per hour)\n" nz nrow(hourly_da) nu / max(1, nrow(hourly_da))
+    end
+end
+# [redispatch.reserve] e2_requirement = "po15": the real-time reserve requirement from P.O. 1.5's terms and this run's
+# DA demand, wind and solar (the largest scheduled unit is added per hour in e2_req)
+if RD_STARTUPS !== nothing && RD_STARTUPS.reserve !== nothing && RD_STARTUPS.reserve.po15 !== nothing
+    let rq = [rd_reserve_po15_base!(RD_STARTUPS.reserve, string(r.date), Int(r.hour), Float64(r.load_mw), Float64(r.wind_mw),
+                                    Float64(r.solar_mw)) for r in eachrow(hourly_da)]
+        @printf "RT reserve     : P.O. 1.5 requirement without the largest unit, %.0f MW per hour (%.0f-%.0f)\n" sum(rq) / max(1, length(rq)) minimum(rq; init = Inf) maximum(rq; init = -Inf)
+    end
 end
 
 # [participation]: the intraday stages clear against partly updated forecasts;
@@ -1612,7 +1748,7 @@ function build_da_nets(date_str, day_ts; nuclear_sched = nothing)
                      renewable_power_factor = RENEWABLE_PF,
                      gen_bus_voltage_control = GEN_BUS_VCTRL,
                      gen_bus_vmin = GEN_BUS_VMIN,
-                     gen_bus_vmax = GEN_BUS_VMAX,
+                     gen_bus_vmax = GEN_BUS_VMAX, voltage_limits_by_kv = VOLT_LIMITS_KV, voltage_limits_scope = VOLT_LIMITS_SCOPE,
                      unit_scale = UNIT_SCALE,
                      cost_override = cost_override_for(date_str),
                      unit_cost_override = unit_cost_override_for(date_str),
@@ -1697,6 +1833,7 @@ function run_copper_plate!(schedule, rows_acc, label, date_str, day_ts, bv, log_
                             foreign = nothing,
                             hold_sched = nothing)
     nets = build_da_nets(date_str, day_ts; nuclear_sched = nuclear_sched)
+    label == "DA" && empty!(BESS_DRAW)   # [bess] charge changes are passed on within a day only (da.jl)
     reservoir_gen_ids = reservoir_ids_of(nets)
     # [balancing].eligible: units that may not move hold their previous-gate MW
     hold_sched === nothing || hold_units!(nets, day_ts, date_str, hold_sched, BAL_ELIGIBLE, BASEMVA)
@@ -1734,6 +1871,14 @@ function run_copper_plate!(schedule, rows_acc, label, date_str, day_ts, bv, log_
               init = UC_STATE_DATE[] == prev_day ? copy(UC_STATE) : nothing,
               mip_gap = UC_CFG.mip_gap, time_limit_s = UC_CFG.time_limit_s)
         UC_INIT_FOR_DAY[String(date_str)] = uc.init
+        # phase I in the chain with intraday starts: ID2/ID3 apply these units' minimum up/down times and this
+        # carry-over to phase I's on-hours, so phase I gets them too (redispatch_phase1.jl, run_phase1_day!)
+        if RD_PHASE1_IN_CHAIN && UC_CFG.intraday_starts
+            UC_PHASE1_RULES[String(date_str)] = Dict(n => (min_up = v.min_up, min_down = v.min_down,
+                init_on = uc.init !== nothing && haskey(uc.init, n) && uc.init[n].on,
+                init_down = (uc.init !== nothing && haskey(uc.init, n)) ? uc.init[n].down : typemax(Int) ÷ 2)
+                for (n, v) in uc.units)
+        end
     elseif label in ("ID2", "ID3") && UC_CFG !== nothing && UC_CFG.intraday_starts
         # Intraday starts: units on in the previous gate stay on, units off may
         # start (da.jl, prev_on); new starts must pay their way (intraday_clear).
@@ -1743,13 +1888,17 @@ function run_copper_plate!(schedule, rows_acc, label, date_str, day_ts, bv, log_
               mip_gap = UC_CFG.mip_gap, time_limit_s = UC_CFG.time_limit_s)
     end
     ucb = (label == "DA" || uc !== nothing) ? nothing : uc_bounds_for(date_str, day_ts)
+    lims = label == "DA" ? nothing : phase1_limits_for(date_str, day_ts)
     extra_water = Ref(0.0)          # [bellman].hydro_budget_topup, below
-    solve_gate(u) = solve_da(nets, reservoir_gen_ids, bv.cuts, bv.v_es,
+    solve_with(u, l) = solve_da(nets, reservoir_gen_ids, bv.cuts, bv.v_es,
                         gurobi_da(log_file = log_file);
                         free_hours = free_set, prev_sched = prev_map, anchor = anchor_map,
                         foreign = foreign,
                         hydro_budget_mwh = topped_budget(bv, extra_water[]),
-                        uc = u, uc_bounds = ucb)
+                        uc = u, uc_bounds = ucb, sec_limits = l)
+    # phase I's security limits never stop the run: a gate they make infeasible is cleared without them
+    # (merge of main, 3 Nov 2026: the hydro top-up below re-solves through this, with the limits again)
+    solve_gate(u) = sec_limits_fallback(() -> solve_with(u, lims), () -> solve_with(u, nothing), lims, label, date_str)
     if uc !== nothing && label == "DA" && UC_CFG.mic_check
         # Minimum-income check loop (unit_commitment.jl, mic_clear)
         result, mic_log = mic_clear(solve_gate, uc, UC_CFG.max_rounds)
@@ -1854,10 +2003,14 @@ function run_cid_rolling!(schedule, rows_acc, date_str, day_ts, bv;
     for hgate in 1:H
         free_set   = Set(hgate:H)
         anchor_map = Dict(h => prev_full[h] for h in hgate:H if haskey(prev_full, h))
-        gate(extra) = solve_da(nets, reservoir_gen_ids, bv.cuts, bv.v_es, gurobi_da();
+        lims = phase1_limits_for(date_str, day_ts)
+        gate_with(extra, l) = solve_da(nets, reservoir_gen_ids, bv.cuts, bv.v_es, gurobi_da();
                             free_hours = free_set, prev_sched = committed, anchor = anchor_map,
                             hydro_budget_mwh = topped_budget(bv, extra),
-                            uc_bounds = uc_bounds_for(date_str, day_ts))
+                            uc_bounds = uc_bounds_for(date_str, day_ts), sec_limits = l)
+        # phase I's security limits, cleared without them if they make the gate infeasible or shed (merge of main)
+        gate(extra) = sec_limits_fallback(() -> gate_with(extra, lims), () -> gate_with(extra, nothing), lims,
+                                          "CID gate h=$(day_ts.hour[hgate])", date_str)
         result   = gate(0.0)
         # Hydro top-up ([bellman].hydro_budget_topup): a short gate is solved again
         # with the budget raised (da.jl, hydro_topup).
@@ -1936,6 +2089,43 @@ function clear_stage_day!(date_str, schedules...)
     GC.gc(false)
 end
 
+# A bounded border-share adjustment must retain an exact country total. In
+# `fixed` mode every boundary injection is already pinned and this is a no-op;
+# in `country_total` mode it fixes the FR and PT sums while the individual bus
+# shares move within sign-consistent limits. There is no exchange-volume slack.
+# (Used by the redispatch and by phase I; defined here, before the market stages,
+# because phase I can run between the DA and ID2 — [redispatch.phase1].in_chain.)
+const XB_SPLIT_WEIGHT = 1e-3
+function add_xb_group_constraints!(pm, gen_dict; nw = PowerModels.nw_id_default)
+    by_c  = Dict{String,Vector{Int}}()
+    tgt_c = Dict{String,Float64}()
+    for (_, g) in gen_dict
+        (startswith(g["name"], "XB_") && abs(g["pmax"] - g["pmin"]) > 1e-9) || continue
+        push!(get!(by_c, g["country"], Int[]), g["index"])
+        tgt_c[g["country"]] = get(tgt_c, g["country"], 0.0) + g["pg"]
+    end
+    for (c, gids) in by_c
+        tot = sum(PowerModels.var(pm, nw, :pg, i) for i in gids)
+        JuMP.@constraint(pm.model, tot == tgt_c[c])
+    end
+    return JuMP.AffExpr(0.0), Dict{String,Tuple{JuMP.VariableRef,JuMP.VariableRef}}()
+end
+
+# Every generator that cleared in the market has to be anchored to its cleared
+# set-point.  The test is by exclusion, not by name prefix: the bus-level fleet
+# carries legacy "G…"/"GAS_ES…" names but the EMPIRE nodal disaggregation also
+# mints "NEW_GasOCGT_ES…", "NEW_Waste_ES…", "WASTE_ES…", "MINIHYDRO_ES…" units
+# (empire_nodal.jl).  Matching on "G" left ~5 GW of those free to float away
+# from the market schedule — the redispatch then started unanchored 80 EUR/MWh
+# OCGT in preference to moving anchored 61 EUR/MWh CCGT, because only the
+# latter pays the anchor penalty.  Excluded here are the modelling pseudo-units
+# that have no market schedule to be held to: load shedding, the slack machine
+# and cross-border injections (XB_ is fixed directly or pinned by its country
+# group constraint). Batteries are handled separately by the callers.
+rd_is_market_unit(name::AbstractString) =
+    !startswith(name, "LS_")   && !startswith(name, "SLACK") &&
+    !startswith(name, "XB_")   && !startswith(name, "BESS_")
+
 # ── Market stages 1–5, DAY BY DAY ─────────────────────────────────────────────
 # Each study day runs its whole chain — DA → ID2 → ID3 → CID → BAL — before the
 # next day starts, as the real calendar does: the DA for day D+1 clears at 12:00
@@ -1997,10 +2187,17 @@ if RUN_MARKET && DA_ENABLED
             @printf "       net FR %.0f…%.0f MW | net PT %.0f…%.0f MW  (+ = import to ES; FR wv %.2f EUR/MWh)\n" fr[1] fr[2] pt[1] pt[2] foreign.fr_wv
         end
 
+        # RD8 in the chain: REE's phase I/II on this day's DA schedule; the intraday
+        # markets start from DA + its changes (PDVP), its started units stay on
+        RD_PHASE1_IN_CHAIN && phase1_in_chain!(RD_STARTUPS, date_str, da_schedule)
+
         # Stage 2 — Intraday auction ID2: all 24 hours tradable, anchored to the
         # DA schedule (minimum-movement adjustment for the ID2 forecast update).
         if ID2_ENABLED
             day_ts = filter(r -> r.date == date_str, hourly_id2)
+            stage_holds("id2") ? hold_stage!(id2_schedule, id2_rows_all, "ID2", date_str, day_ts,
+                                             (d, h) -> get(da_schedule, (d, h), nothing), h -> "DA";
+                                             nuclear_sched = da_schedule) :
             run_copper_plate!(id2_schedule, id2_rows_all, "ID2", date_str, day_ts, bv, "id2";
                               nuclear_sched = da_schedule,
                               prev_schedule = da_schedule)
@@ -2011,6 +2208,10 @@ if RUN_MARKET && DA_ENABLED
         # 12 delivery hours (12–23); hours 0–11 keep their ID2 schedule.
         if ID3_ENABLED
             day_ts = filter(r -> r.date == date_str, hourly_id3)
+            stage_holds("id3") ? hold_stage!(id3_schedule, id3_rows_all, "ID3", date_str, day_ts,
+                                             (d, h) -> ID2_ENABLED ? get(id2_schedule, (d, h), nothing) : da_sched_for(d, h),
+                                             h -> ID2_ENABLED ? "ID2" : "DA";
+                                             nuclear_sched = DIAGNOSTIC_OUTPUT ? da_nuclear_schedule : da_schedule) :
             run_copper_plate!(id3_schedule, id3_rows_all, "ID3", date_str, day_ts, bv, "id3";
                               nuclear_sched = DIAGNOSTIC_OUTPUT ? da_nuclear_schedule : da_schedule,
                               free_hours_actual = Set(12:23),
@@ -2026,6 +2227,9 @@ if RUN_MARKET && DA_ENABLED
             cid_anchor_base(d, h) = ID3_ENABLED ? (id3_sched_for(d, h) !== nothing ? id3_sched_for(d, h) :
                                                    ID2_ENABLED ? id2_sched_for(d, h) : da_sched_for(d, h)) :
                                     ID2_ENABLED ? id2_sched_for(d, h) : da_sched_for(d, h)
+            stage_holds("cid") ? hold_stage!(cid_schedule, cid_rows_all, "CID", date_str, day_ts, cid_anchor_base,
+                                             h -> ID3_ENABLED && h >= 12 ? "ID3" : ID2_ENABLED ? "ID2" : "DA";
+                                             nuclear_sched = DIAGNOSTIC_OUTPUT ? da_nuclear_schedule : da_schedule) :
             run_cid_rolling!(cid_schedule, cid_rows_all, date_str, day_ts, bv;
                              nuclear_sched = DIAGNOSTIC_OUTPUT ? da_nuclear_schedule : da_schedule,
                              anchor_base = cid_anchor_base)
@@ -2043,6 +2247,20 @@ if RUN_MARKET && DA_ENABLED
                              id2_schedule, id3_schedule, cid_schedule)
         end
     end
+    empty!(BESS_DRAW)   # [bess] the last day's charge changes are not needed after the market stages (da.jl)
+end
+
+# In-chain runs (phase I inside the market chain): the unit-commitment state is final once the market stages
+# and phase I of the last study day are cleared (the AC check and real time below never change it), so it is
+# written now, not only at the end of the run. A pipelined year run (redispatch_realism/solstorm_start_year_pipeline.sh)
+# starts the next week from it while this week's AC check and real time still run.
+if RUN_MARKET && RD_PHASE1_IN_CHAIN && UC_CFG !== nothing && UC_STATE_DATE[] != ""
+    open(joinpath(RESULTS, "uc_state.json"), "w") do io
+        JSON.print(io, Dict("date" => UC_STATE_DATE[],
+                            "units" => Dict(u => Dict("on" => v.on, "up" => v.up, "down" => v.down)
+                                            for (u, v) in UC_STATE)), 2)
+    end
+    @printf "  uc_state.json : %d units, end of %s (written after the market stages, in-chain)\n" length(UC_STATE) UC_STATE_DATE[]
 end
 
 # Reconstruct a (date,hour) ⇒ Dict(unit ⇒ MW) anchor schedule from a previous
@@ -2198,43 +2416,12 @@ function rd_dump_iis(pm, network; label::Union{Nothing,String} = nothing)
     println("  IIS: $n_conflict conflicting constraints written to $out")
 end
 
-# A bounded border-share adjustment must retain an exact country total. In
-# `fixed` mode every boundary injection is already pinned and this is a no-op;
-# in `country_total` mode it fixes the FR and PT sums while the individual bus
-# shares move within sign-consistent limits. There is no exchange-volume slack.
-const XB_SPLIT_WEIGHT = 1e-3
-function add_xb_group_constraints!(pm, gen_dict; nw = PowerModels.nw_id_default)
-    by_c  = Dict{String,Vector{Int}}()
-    tgt_c = Dict{String,Float64}()
-    for (_, g) in gen_dict
-        (startswith(g["name"], "XB_") && abs(g["pmax"] - g["pmin"]) > 1e-9) || continue
-        push!(get!(by_c, g["country"], Int[]), g["index"])
-        tgt_c[g["country"]] = get(tgt_c, g["country"], 0.0) + g["pg"]
-    end
-    for (c, gids) in by_c
-        tot = sum(PowerModels.var(pm, nw, :pg, i) for i in gids)
-        JuMP.@constraint(pm.model, tot == tgt_c[c])
-    end
-    return JuMP.AffExpr(0.0), Dict{String,Tuple{JuMP.VariableRef,JuMP.VariableRef}}()
-end
-
-# Every generator that cleared in the market has to be anchored to its cleared
-# set-point.  The test is by exclusion, not by name prefix: the bus-level fleet
-# carries legacy "G…"/"GAS_ES…" names but the EMPIRE nodal disaggregation also
-# mints "NEW_GasOCGT_ES…", "NEW_Waste_ES…", "WASTE_ES…", "MINIHYDRO_ES…" units
-# (empire_nodal.jl).  Matching on "G" left ~5 GW of those free to float away
-# from the market schedule — the redispatch then started unanchored 80 EUR/MWh
-# OCGT in preference to moving anchored 61 EUR/MWh CCGT, because only the
-# latter pays the anchor penalty.  Excluded here are the modelling pseudo-units
-# that have no market schedule to be held to: load shedding, the slack machine
-# and cross-border injections (XB_ is fixed directly or pinned by its country
-# group constraint). Batteries are handled separately by the callers.
-rd_is_market_unit(name::AbstractString) =
-    !startswith(name, "LS_")   && !startswith(name, "SLACK") &&
-    !startswith(name, "XB_")   && !startswith(name, "BESS_")
+# add_xb_group_constraints! and rd_is_market_unit: defined above the market stages
+# (phase I inside the chain uses them between the DA and ID2).
 
 function solve_anchored_opf(network, gens, optimizer, sched;
-                            iis_label::Union{Nothing,String} = nothing)
+                            iis_label::Union{Nothing,String} = nothing,
+                            model_hook = nothing)     # f(pm) run just before solving (RD9)
     if sched === nothing || (RD_OBJECTIVE == "quadratic" && ANCHOR_WEIGHT <= 0)
         return rd_solve_ac_opf(network, optimizer)
     end
@@ -2267,6 +2454,8 @@ function solve_anchored_opf(network, gens, optimizer, sched;
         base_obj = JuMP.objective_function(pm.model)
         JuMP.@objective(pm.model, Min,
             base_obj + ANCHOR_WEIGHT * pen + XB_SPLIT_WEIGHT * xb_pen + xb_ct_cost)
+    elseif RD_OBJECTIVE == "ree"   # REE's cost rule, pay-as-bid (redispatch_objective.jl)
+        rd_ree_objective!(pm, gens, sched, RD_BIDS, RD_CURRENT_PDA[], xb_ct_cost)
     else   # cost_weighted
         dev = zero(JuMP.AffExpr)
         for (_, g) in gens
@@ -2284,6 +2473,9 @@ function solve_anchored_opf(network, gens, optimizer, sched;
         end
         JuMP.@objective(pm.model, Min, dev + xb_ct_cost)
     end
+    RD_STARTUPS === nothing || rd_add_reserve!(pm, gens, RD_STARTUPS.reserve, RD_CURRENT_RESERVE[])   # RD7
+    hydro_budget_constrain!(pm, network)                                                             # RD13
+    model_hook === nothing || model_hook(pm)
     result = PowerModels.optimize_model!(pm; optimizer = optimizer)
     if RD_PF_MODEL == "DC" &&
        result["termination_status"] in (JuMP.MOI.INFEASIBLE, JuMP.MOI.INFEASIBLE_OR_UNBOUNDED)
@@ -2315,6 +2507,22 @@ n_total  = nrow(hourly_rd)
 n_solved = 0
 
 if RD_ENABLED
+if RD_STARTUPS !== nothing && RD_STARTUPS.phase1 !== nothing && RD_STARTUPS.phase1.replay_saved
+    RD_FROM_SAVED == "BAL" || error("[redispatch.phase1].replay_saved needs [redispatch].from_saved = \"BAL\"")
+    println("\n── Phase I replayed from the saved week (real time only; phase I is not solved again) ──")
+    rd_phase1_replay!(RESULTS, RD_STARTUPS)
+elseif RD_STARTUPS !== nothing && RD_STARTUPS.phase1 !== nothing && !RD_PHASE1_IN_CHAIN   # RD8: phase I/II per day first
+    println("\n── Phase I/II: technical constraints on the day-ahead schedule (DC unit commitment) ──")
+    for d in TARGET_DAYS
+        run_phase1_day!(RD_STARTUPS, d)
+        RD_STARTUPS.phase1.ac_check && phase1_ac_check_day!(RD_STARTUPS, d)   # step C
+    end
+elseif RD_PHASE1_IN_CHAIN && RD_STARTUPS.phase1.ac_check                       # level 1: DC part was in the chain
+    println("\n── Phase I AC check after the markets (phase I's unit commitment ran in the chain) ──")
+    for d in TARGET_DAYS
+        phase1_ac_check_day!(RD_STARTUPS, d)
+    end
+end
 println("\n── Stage 6: Redispatch ($(RD_PF_MODEL) OPF via $(RD_SOLVER_NAME), anchored to $(rd_anchor_label())) ──")
 
 # ────────────────────────────────────────────────────────────
@@ -2328,8 +2536,11 @@ if RD_WATER_VALUE == "constant"
         bv       = day_bellman[date_str]
         label    = "$date_str h$(lpad(hour, 2, '0'))"
         sched_hour = rd_sched_for(date_str, hour)
+        # RD8: real time starts from the balancing schedule plus phase I/II's changes
+        RD_STARTUPS !== nothing && RD_STARTUPS.phase1 !== nothing &&
+            (sched_hour = phase1_anchor(sched_hour, date_str, hour))
 
-        net = prepare_network(ts.load_mw - xb_export_offset(date_str, hour),
+        net = prepare_network(rd_load_mw(ts.load_mw - xb_export_offset(date_str, hour)),
                               ts.solar_mw, ts.wind_mw;
                               hydro_reservoir_cost = bv.water_value,
                               crossborder_inj = crossborder_inj_for(date_str, hour),
@@ -2348,14 +2559,17 @@ if RD_WATER_VALUE == "constant"
                               voltage_band = VOLTAGE_BAND,
                               line_rating_factor = LINE_RATING_FACTOR,
                               reactors_enabled = REACTORS_ENABLED,
-                              reactor_in_service_pct = REACTOR_PCT,
+                              reactor_in_service_pct = REACTOR_PCT, reactor_switchable = REACTOR_SWITCHABLE,
                               load_power_factor = LOAD_PF,
                               apparent_power_limit = APPARENT_POWER_LIMIT,
                               rated_power_factor = RATED_PF,
                               renewable_power_factor = RENEWABLE_PF,
                               gen_bus_voltage_control = GEN_BUS_VCTRL,
                               gen_bus_vmin = GEN_BUS_VMIN,
-                              gen_bus_vmax = GEN_BUS_VMAX,
+                              gen_bus_vmax = GEN_BUS_VMAX, voltage_limits_by_kv = VOLT_LIMITS_KV, voltage_limits_scope = VOLT_LIMITS_SCOPE,
+                              q_requires_online = RD_Q_ONLINE,
+                              q_online_min_frac = RD_Q_ONLINE_FRAC,
+                              q_condenser_ok = RD_Q_CONDENSER,
                               unit_scale = UNIT_SCALE,
                               cost_override = cost_override_for(date_str),
                               unit_cost_override = unit_cost_override_for(date_str),
@@ -2365,13 +2579,21 @@ if RD_WATER_VALUE == "constant"
                               line_scale = LINE_SCALE,
                               rating_scale = RATING_SCALE,
                               extra_lines = EXTRA_LINES)
+        rd_network_fixes!(net)                            # islands to the HVDC link; REE connection voltages; junctions
         (; network, gens, branches, dclines, loads) = net
+        apply_phase1_limits_rt!(network, date_str, hour)  # [redispatch.phase1].security_limits_rt
 
         log_file = DIAGNOSTIC_OUTPUT ? nothing :
                    joinpath(IPOPT_LOG_DIR, "$(date_str)_h$(lpad(hour, 2, '0')).log")
-        result = solve_anchored_opf(network, gens, rd_optimizer_single(log_file = log_file),
-                                    sched_hour; iis_label = label)
+        RD_BIDS === nothing || (RD_CURRENT_PDA[] = rd_da_price(date_str, hour))
+        hydro_budget_cap!(network, sched_hour, RD_HYDRO_BUDGET, "rt", date_str)      # RD13 water budget
+        result = RD_STARTUPS === nothing ?
+            solve_anchored_opf(network, gens, rd_optimizer_single(log_file = log_file),
+                               sched_hour; iis_label = label) :
+            solve_hour_with_startups(network, gens, k -> rd_optimizer_single(log_file = su_log(log_file, k)),
+                                     sched_hour, RD_STARTUPS_RT; label = label, date_str = date_str, hour = hour)
         status = string(result["termination_status"])
+        status in RD_SU_OK && hydro_budget_record!(result, network, sched_hour, RD_HYDRO_BUDGET, "rt", date_str)
 
         @printf "[%2d/%d] %s\n" (n_solved + 1) n_total label
 
@@ -2407,7 +2629,7 @@ elseif RD_WATER_VALUE == "piecewise"
         # are frozen at their CID set-point, every other unit is free.
         # Reservoir hydro carries no separate linear adder here because the
         # Bellman cost-to-go term below supplies its opportunity cost.
-        nets = [prepare_network(ts.load_mw - xb_export_offset(date_str, ts.hour),
+        nets = [prepare_network(rd_load_mw(ts.load_mw - xb_export_offset(date_str, ts.hour)),
                                 ts.solar_mw, ts.wind_mw;
                                 hydro_reservoir_cost = 0.0,
                                 crossborder_inj = crossborder_inj_for(date_str, ts.hour),
@@ -2426,14 +2648,17 @@ elseif RD_WATER_VALUE == "piecewise"
                                 voltage_band = VOLTAGE_BAND,
                                 line_rating_factor = LINE_RATING_FACTOR,
                                 reactors_enabled = REACTORS_ENABLED,
-                                reactor_in_service_pct = REACTOR_PCT,
+                                reactor_in_service_pct = REACTOR_PCT, reactor_switchable = REACTOR_SWITCHABLE,
                                 load_power_factor = LOAD_PF,
                                 apparent_power_limit = APPARENT_POWER_LIMIT,
                                 rated_power_factor = RATED_PF,
                                 renewable_power_factor = RENEWABLE_PF,
                                 gen_bus_voltage_control = GEN_BUS_VCTRL,
                                 gen_bus_vmin = GEN_BUS_VMIN,
-                                gen_bus_vmax = GEN_BUS_VMAX,
+                                gen_bus_vmax = GEN_BUS_VMAX, voltage_limits_by_kv = VOLT_LIMITS_KV, voltage_limits_scope = VOLT_LIMITS_SCOPE,
+                                q_requires_online = RD_Q_ONLINE,
+                                q_online_min_frac = RD_Q_ONLINE_FRAC,
+                                q_condenser_ok = RD_Q_CONDENSER,
                                 unit_scale = UNIT_SCALE,
                                 cost_override = cost_override_for(date_str),
                                 unit_cost_override = unit_cost_override_for(date_str),
@@ -2444,6 +2669,7 @@ elseif RD_WATER_VALUE == "piecewise"
                                 rating_scale = RATING_SCALE,
                                 extra_lines = EXTRA_LINES)
                 for ts in eachrow(day_ts)]
+        foreach(rd_network_fixes!, nets)                  # islands to the HVDC link; REE connection voltages; junctions
 
         # Generator IDs (Int) for Spanish reservoir hydro — same topology every hour
         reservoir_gen_ids = sort([parse(Int, k) for (k, g) in nets[1].gens
@@ -2693,6 +2919,8 @@ if RD_ENABLED
         CSV.write(joinpath(RESULTS, "ac_failures.csv"), DataFrame(ac_failure_rows))
         @printf "  ac_failures.csv  : %d rows (where each failed AC hour breaks limits)\n" length(ac_failure_rows)
     end
+    write_rd_startups(RESULTS)
+    write_rd_phase1(RESULTS)
     if !isempty(xb_redispatch_rows)
         CSV.write(joinpath(RESULTS, "xb_redispatch.csv"), DataFrame(xb_redispatch_rows))
         @printf "  xb_redispatch.csv: %d rows (DA shares versus physical redispatch split)\n" length(xb_redispatch_rows)

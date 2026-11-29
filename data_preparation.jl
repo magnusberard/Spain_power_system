@@ -32,6 +32,57 @@ const REACTOR_MVAR_400KV      = 11_750.0
 const REACTOR_MVAR_LE220KV    =  3_722.0
 const REACTOR_HV_THRESHOLD_KV = 380.0      # base_kv ≥ ⇒ "400 kV" group, else "≤220 kV"
 const REACTOR_FILE            = joinpath(DATA, "reactors.csv")
+# Reactive power of renewables' connection networks (collector cables and step-up transformers),
+# total Mvar at 1.0 pu, set from [reactors].res_connection_mvar (0 = off).  REE (2024) reports
+# that these networks generate "thousands of Mvar", uncompensated, causing overvoltage when wind
+# and solar output is low.  Added as capacitive shunts at the wind/solar buses, shared by
+# installed MW (add_res_connection_shunts!).
+const RES_CONNECTION_MVAR     = Ref(0.0)
+# Data/lines.csv lists 694 lines twice, as rows "<id>a" and "<id>b" identical in every field, each
+# with circuits = 2 (692 pairs), so a double-circuit line enters as four parallel circuits: line
+# charging 35 Gvar instead of the ~21 Gvar this README states for "~48 000 km" of 400/220 kV
+# circuits, and 1.8× REE's circuit-km (22,013 km at 400 kV, 20,189 at 220 kV, end 2023).
+# [network].dedup_ab_lines = true counts each such pair once (the circuits of each row halved).
+const DEDUP_AB_LINES          = Ref(false)
+# Reactive band of synchronous units (thermal, hydro, nuclear, CHP), as a fraction of installed MW
+# on top of the MVA circle: |Q| ≤ sync_q_frac · installed.  P.O. 7.4 (2000) obliges generators to a
+# band of ±15 % of P (power factor 0.989); more is optional and paid.  The ENTSO-E report on the
+# 28 April 2025 blackout found conventional units below 75 % of the reactive power REE asked for.
+# [generators].sync_q_frac = 0 keeps the full MVA circle (as before).
+const SYNC_Q_FRAC             = Ref(0.0)
+# Down-only units in the redispatch ([redispatch].down_only, fuels or technologies, e.g. ["Nuclear",
+# "CHP"]): instead of frozen at the day-ahead set-point they may be turned down, not up: pmax = the
+# schedule, pmin = their technical minimum (CHP blocks: min_frac; others: down_only_min_frac ×
+# installed).  REE turned down 0.8 TWh of CHP and 0.9 TWh of nuclear in 2024's phase I/II (I90).
+const DOWN_ONLY               = Ref(Set{String}())
+const DOWN_ONLY_MIN_FRAC      = Ref(0.5)
+is_down_only(fuel, tech) = !isempty(DOWN_ONLY[]) && (fuel in DOWN_ONLY[] || tech in DOWN_ONLY[])
+# Both-ways units in the redispatch ([redispatch].both_ways, e.g. ["Nuclear"]): instead of frozen at the day-ahead
+# set-point they may be turned down (as down_only: to down_only_min_frac × installed) and up, to the day's available
+# capacity (pmax before freezing: installed × nuclear availability). REE raised 3.0 TWh of nuclear in 2024's phase I,
+# 2.5 TWh of it at Ascó 1–2 in March–June after the day-ahead had cut it (I90DIA03; 5 Nov 2026).
+const BOTH_WAYS               = Ref(Set{String}())
+is_both_ways(fuel, tech) = !isempty(BOTH_WAYS[]) && (fuel in BOTH_WAYS[] || tech in BOTH_WAYS[])
+
+"""
+    ab_duplicate_ids(line_df) -> Set{String}
+
+Ids of the lines whose a/b twin is an identical copy (same buses, voltage, circuits, length,
+impedance, capacitance and rating).
+"""
+function ab_duplicate_ids(line_df)
+    ids = Set{String}()
+    cols = (:bus0, :bus1, :voltage, :circuits, :length, :r_per_length, :x_per_length, :c_per_length, :Imax)
+    byid = Dict(String(r.line_id) => r for r in eachrow(line_df))
+    for (id, r) in byid
+        m = match(r"^(.*)([ab])$", id)
+        m === nothing && continue
+        twin = get(byid, m.captures[1] * (m.captures[2] == "a" ? "b" : "a"), nothing)
+        twin === nothing && continue
+        all(isequal(r[c], twin[c]) for c in cols) && push!(ids, id)
+    end
+    return ids
+end
 
 # Round-trip efficiency of the pumped-storage fleet.  Unlike the Li-Ion BESS —
 # where the loss is second order at the fleet sizes involved — Spain's ~8 GW of
@@ -107,8 +158,14 @@ end
 # that file to regenerate the disaggregation (e.g. after changing the line
 # data).  `in_service_pct` then scales how much of the installed fleet is
 # energised at the operating point — set it in config.toml ([reactors]).
+#
+# `switchable` ([reactors].switchable, off by default): REE connects reactors at
+# low load and disconnects them at high load.  Each bus's reactor is then a
+# reactive-only device ("RX_<bus>": 0 MW, absorbing 0…installed × in_service_pct
+# MVAr, no cost) that the AC stage sets, instead of a fixed shunt.  Its absorption
+# is not scaled by V² as a real shunt's is (within the voltage band, ±10 %).
 function add_reactor_shunts!(network, buses, branches, bus_idx;
-                             enabled::Bool, in_service_pct::Float64)
+                             enabled::Bool, in_service_pct::Float64, switchable::Bool = false)
     enabled || return
     BASE      = network["baseMVA"]
     installed = Dict{Int,Float64}()        # bus index ⇒ installed reactor [MVAr]
@@ -153,9 +210,22 @@ function add_reactor_shunts!(network, buses, branches, bus_idx;
 
     scale = in_service_pct / 100.0
     n = length(network["shunt"])        # append after any existing shunts
+    ng = length(network["gen"])
     for (bi, q_inst) in installed
         q = q_inst * scale
         q > 1e-9 || continue
+        if switchable
+            ng += 1
+            network["gen"][string(ng)] = Dict{String,Any}(
+                "index" => ng, "gen_bus" => bi, "name" => "RX_" * buses[string(bi)]["name"],
+                "fuel" => "Reactor", "technology" => "Shunt", "installed_mw" => 0.0,
+                "pmax" => 0.0, "pmin" => 0.0, "pg" => 0.0,
+                "qmax" => 0.0, "qmin" => -q / BASE, "qg" => 0.0,
+                "vg" => 1.0, "mbase" => BASE, "gen_status" => 1,
+                "model" => 2, "ncost" => 2, "cost" => [0.0, 0.0],
+                "startup" => 0.0, "shutdown" => 0.0)
+            continue
+        end
         n += 1
         network["shunt"][string(n)] = Dict{String,Any}(
             "index"     => n,
@@ -166,6 +236,35 @@ function add_reactor_shunts!(network, buses, branches, bus_idx;
         )
     end
     return
+end
+
+"""
+    add_res_connection_shunts!(network, total_mvar)
+
+Capacitive shunts for the connection networks of wind and solar plants: `total_mvar` (at
+1.0 pu) shared over the buses with wind or solar units in proportion to their installed MW.
+A shunt's Mvar scales with V², as cable charging does, and does not depend on the plants'
+output.  Returns the number of buses that got one.
+"""
+function add_res_connection_shunts!(network, total_mvar::Float64)
+    total_mvar > 0 || return 0
+    BASE = network["baseMVA"]
+    mw = Dict{Int,Float64}()
+    for (_, g) in network["gen"]
+        get(g, "fuel", "") in ("Wind", "Solar") || continue
+        mw[g["gen_bus"]] = get(mw, g["gen_bus"], 0.0) + Float64(get(g, "installed_mw", g["pmax"] * BASE))
+    end
+    tot = sum(values(mw); init = 0.0)
+    tot > 0 || return 0
+    n = length(network["shunt"])
+    for (bi, m) in mw
+        n += 1
+        network["shunt"][string(n)] = Dict{String,Any}(
+            "index" => n, "shunt_bus" => bi, "gs" => 0.0,
+            "bs" => total_mvar * m / tot / BASE,     # positive ⇒ capacitive (produces reactive power)
+            "status" => 1)
+    end
+    return length(mw)
 end
 
 function marginal_cost(cost_df::DataFrame, fuel::String, tech::String)::Float64
@@ -223,6 +322,7 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
                          line_rating_factor::Float64 = 0.70,
                          reactors_enabled::Bool      = true,
                          reactor_in_service_pct::Float64 = 100.0,
+                         reactor_switchable::Bool    = false,   # [reactors].switchable: see add_reactor_shunts!
                          load_power_factor::Float64      = 1.0,
                          apparent_power_limit::Bool      = true,
                          rated_power_factor::Float64     = 0.90,
@@ -230,6 +330,28 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
                          gen_bus_voltage_control::Bool   = false,
                          gen_bus_vmin::Float64           = 0.98,
                          gen_bus_vmax::Float64           = 1.03,
+                         # [network].voltage_limits_by_kv (off by default): REE's band per
+                         # voltage level (P.O. 1.4 §3.2: 400 kV 390–420 kV, 220 kV 205–245 kV),
+                         # nominal kV ⇒ (vmin, vmax) pu, for the generator (AVR) buses (scope
+                         # "generator") or every bus ("all") whose level is within 15 % of a
+                         # listed one; other buses keep the bands above.
+                         voltage_limits_by_kv = nothing,
+                         voltage_limits_scope::String = "generator",
+                         # [redispatch].q_requires_online (step RD3, off by default):
+                         # reactive power has to come from equipment that is running.
+                         #   • a synchronous unit whose anchored schedule is below
+                         #     q_online_min_frac × installed is OFF: qmin = qmax = 0
+                         #     (a turbine must be synchronised, i.e. at minimum load,
+                         #     to give reactive power — that is why REE starts units
+                         #     for voltage control).  "Fuel:technology" entries in
+                         #     q_condenser_ok may still give reactive power at 0 MW.
+                         #   • a load-shedding unit gives reactive power only in
+                         #     proportion to the load it sheds (|Q| ≤ P·qd/pd); before,
+                         #     every load bus had a free ±pd reactive source.
+                         # Only meaningful with da_dispatch (the redispatch anchor).
+                         q_requires_online::Bool = false,
+                         q_online_min_frac::Float64 = 0.01,
+                         q_condenser_ok = String[],
                          # [scenario] overrides (EMPIRE future system; see
                          # empire_scenario.jl — all `nothing` for the 2024 run):
                          #   unit_scale    : (fuel, technology) ⇒ capacity factor the
@@ -411,6 +533,10 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
                   (bus_type == 3 || row.bus_id in synchronous_gen_buses)
         vmax_b  = avr_bus ? gen_bus_vmax : 1.0 + voltage_band
         vmin_b  = avr_bus ? gen_bus_vmin : 1.0 - voltage_band
+        if voltage_limits_by_kv !== nothing && (avr_bus || voltage_limits_scope == "all")
+            lv = argmin(k -> abs(k - vn), collect(keys(voltage_limits_by_kv)))
+            abs(lv - vn) <= 0.15 * lv && ((vmin_b, vmax_b) = voltage_limits_by_kv[lv])
+        end
         buses[string(i)] = Dict{String,Any}(
             "index"    => i,  "bus_i"    => i,
             "bus_type" => bus_type,
@@ -426,6 +552,7 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
     # ── Branches: AC lines ───────────────────────────────────
     branches  = Dict{String,Any}()
     br_count  = 0
+    ab_dup    = DEDUP_AB_LINES[] ? ab_duplicate_ids(line_df) : Set{String}()
     for row in eachrow(line_df)
         haskey(bus_idx, row.bus0) || continue
         haskey(bus_idx, row.bus1) || continue
@@ -437,6 +564,7 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
         # thermal rating (√3·V·Imax per circuit) multiply by N.  The corridor
         # expansion factor of the nodal scenario acts as extra parallel circuits.
         nc     = max(Float64(row.circuits), 1.0) * lscale(row.line_id)
+        String(row.line_id) in ab_dup && (nc /= 2)          # [network].dedup_ab_lines
         r_pu   = (Float64(row.r_per_length) * L) / z_base / nc
         x_pu   = max((Float64(row.x_per_length) * L) / z_base / nc, 1e-4)
         c_F    = Float64(row.c_per_length) * 1e-9 * L
@@ -580,6 +708,8 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
                              (p[1], lowercase(p[2]))
                          end for f in frozen_fuels if occursin(':', String(f)))
     is_fuel_frozen(fuel, tech) = fuel in _frozen_bare || (fuel, lowercase(tech)) in _frozen_pairs
+    _condenser = Set(lowercase(String(f)) for f in q_condenser_ok)
+    is_condenser_ok(fuel, tech) = lowercase(fuel) in _condenser || lowercase("$fuel:$tech") in _condenser
 
     gens      = Dict{String,Any}()
     gen_count = 0
@@ -639,6 +769,10 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
             else
                 smax_pu = cap_mw > 0 ? (cap_mw / BASEMVA) / rated_power_factor : Inf
                 isfinite(smax_pu) && ((qmax_pu, qmin_pu) = (smax_pu, -smax_pu))
+                if SYNC_Q_FRAC[] > 0 && cap_mw > 0                     # [generators].sync_q_frac
+                    qb = SYNC_Q_FRAC[] * cap_mw / BASEMVA
+                    qmax_pu, qmin_pu = min(qmax_pu, qb), max(qmin_pu, -qb)
+                end
             end
         end
 
@@ -684,6 +818,15 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
         pmin_free = is_pumped ? -pump_pu : nuc_floor
         pmin_g  = is_frozen ? frozen_pu : pmin_free
         pmax_g  = is_frozen ? frozen_pu : pmax_pu
+        # redispatch builds only (they pass da_dispatch; the market stages freeze nuclear via
+        # nuclear_da_dispatch and must keep it frozen)
+        if is_frozen && da_dispatch !== nothing && is_down_only(String(row.primary_fuel), String(row.technology))   # [redispatch].down_only
+            pmin_g = min(frozen_pu, DOWN_ONLY_MIN_FRAC[] * cap_mw / BASEMVA)
+        end
+        if is_frozen && da_dispatch !== nothing && is_both_ways(String(row.primary_fuel), String(row.technology))   # [redispatch].both_ways
+            pmin_g = min(frozen_pu, DOWN_ONLY_MIN_FRAC[] * cap_mw / BASEMVA)
+            pmax_g = max(frozen_pu, pmax_pu)
+        end
         pg_strt = frozen_pu !== nothing ? clamp(frozen_pu, pmin_free, pmax_pu) :
                   nuc_floor > 0.0       ? pmax_pu :
                   is_pumped             ? 0.0     : pmax_pu/2
@@ -691,6 +834,15 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
         # its reactive capability, but offers no active power in this gate.
         if islands_off_market && island_unit
             pmin_g = pmax_g = pg_strt = 0.0
+        end
+        # RD3: a synchronous unit its anchor schedule leaves off gives no reactive
+        # power (pumping counts as running: the machine is synchronised).  Island
+        # units are exempt: they are out of the market and run by the redispatch.
+        if q_requires_online && da_dispatch !== nothing && !island_unit &&
+           !(String(row.primary_fuel) in ("Wind", "Solar")) &&
+           !is_condenser_ok(String(row.primary_fuel), String(row.technology)) &&
+           (frozen_pu === nothing || abs(frozen_pu) < q_online_min_frac * cap_mw / BASEMVA)
+            qmax_pu = qmin_pu = 0.0
         end
 
         gen_count += 1
@@ -780,6 +932,10 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
                 da_pu = (!isnothing(da_dispatch) && haskey(da_dispatch, name)) ?
                         da_dispatch[name] / BASEMVA : nothing
                 s_pu  = apparent_power_limit ? p_pu / rated_power_factor : p_pu
+                # RD3: a block cleared at (about) 0 MW is not running.
+                q_pu  = (q_requires_online && da_dispatch !== nothing &&
+                         (da_pu === nothing || da_pu < q_online_min_frac * p_pu)) ? 0.0 : s_pu
+                SYNC_Q_FRAC[] > 0 && (q_pu = min(q_pu, SYNC_Q_FRAC[] * p_pu))   # [generators].sync_q_frac
                 gen_count += 1
                 gens[string(gen_count)] = Dict{String,Any}(
                     "index"        => gen_count,
@@ -789,10 +945,11 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
                     "technology"   => String(blk.technology),
                     "installed_mw" => p_mw,
                     "pmax"         => da_pu === nothing ? p_pu  : da_pu,
-                    "pmin"         => da_pu === nothing ? lo_pu : da_pu,
+                    "pmin"         => da_pu === nothing ? lo_pu :
+                                      is_down_only(String(blk.fuel), String(blk.technology)) ? min(da_pu, lo_pu) : da_pu,
                     "pg0"          => da_pu === nothing ? p_pu  : da_pu,
                     "pg"           => da_pu === nothing ? p_pu  : da_pu,
-                    "qmax"         => s_pu,   "qmin" => -s_pu,
+                    "qmax"         => q_pu,   "qmin" => -q_pu,
                     "smax"         => s_pu,   "qp_ratio" => Inf,
                     "qg"           => 0.0,
                     "vg"           => 1.0,
@@ -816,7 +973,10 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
         "technology"   => "Slack",
         "installed_mw" => 9999.0 * BASEMVA,
         "pmax"         =>  9999.0,  "pmin" => 0.0,
-        "qmax"       =>  9999.0,  "qmin" => -9999.0,
+        # RD3: the slack balances energy; it is no free reactive source (it gave
+        # ~1 Gvar once load shedding and idle units stopped giving reactive power).
+        "qmax"       =>  q_requires_online ? 0.0 : 9999.0,
+        "qmin"       =>  q_requires_online ? 0.0 : -9999.0,
         "pg"         => 0.0,      "qg"   => 0.0,
         "vg"         => 1.0,
         "mbase"      => BASEMVA,
@@ -961,6 +1121,9 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
     for (_, load) in loads
         bus_i  = load["load_bus"]
         pd_pu  = load["pd"]
+        # RD3: shedding x MW removes x·qd/pd of reactive demand, no more; the
+        # |Q| ≤ k·P link is enforced by add_gen_capability! through qp_ratio.
+        ls_q   = q_requires_online ? pd_pu * const_qd : pd_pu
         gen_count += 1
         gens[string(gen_count)] = Dict{String,Any}(
             "index"        => gen_count,
@@ -970,7 +1133,8 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
             "technology"   => "LoadShed",
             "installed_mw" => pd_pu * BASEMVA,
             "pmax"         => pd_pu,   "pmin" => 0.0,
-            "qmax"         => pd_pu,   "qmin" => -pd_pu,
+            "qmax"         => ls_q,    "qmin" => -ls_q,
+            "qp_ratio"     => q_requires_online ? const_qd : Inf,
             "pg"           => 0.0,     "qg"   => 0.0,
             "vg"           => 1.0,
             "mbase"        => BASEMVA,
@@ -999,7 +1163,9 @@ function prepare_network(total_load_mw::Float64 = TOTAL_LOAD_MW,
     # Attach the disaggregated shunt-reactor fleet (absorbs EHV line charging).
     add_reactor_shunts!(network, buses, branches, bus_idx;
                         enabled        = reactors_enabled,
-                        in_service_pct = reactor_in_service_pct)
+                        in_service_pct = reactor_in_service_pct,
+                        switchable     = reactor_switchable)
+    add_res_connection_shunts!(network, RES_CONNECTION_MVAR[])
 
     return (
         network  = network,

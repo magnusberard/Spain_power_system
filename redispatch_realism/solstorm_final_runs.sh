@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The final year runs (11 Nov 2026), started from the login node with no editing: it finds free compute nodes itself
 # (cores minus load >= NEED_CORES, available memory >= NEED_GB), gives each run its own node and starts it there with
-# redispatch_realism/solstorm_start_year_pipeline.sh, in this repo copy (the ly9b copy: border ties over Data/).
+# redispatch_realism/solstorm_start_year_pipeline.sh, in this repo copy. The border ties (ES00814 to PT, Vic-Baixas,
+# Aldeadavila-Pocinho) are committed in Data/ since the 29 Nov rerun branch; use a fresh clone nobody edits meanwhile.
+# Out folders are $RES/${TAG}..., TAG=fin_ by default: a new TAG never reuses an older run or NTC cache.
 #
 #   bash redispatch_realism/solstorm_final_runs.sh plan1     show which node would get which run (starts nothing)
-#   bash redispatch_realism/solstorm_final_runs.sh start1    2024 Partial + Passive, NTC precompute for Trinity + NECP
+#   bash redispatch_realism/solstorm_final_runs.sh start1    2024 Active + Partial + Passive, NTC precompute for Trinity + NECP
 #   bash redispatch_realism/solstorm_final_runs.sh plan2     the six 2035 runs (needs the NTC of their scenario: 52/52)
 #   bash redispatch_realism/solstorm_final_runs.sh start2
 #   bash redispatch_realism/solstorm_final_runs.sh status    progress of every run
@@ -16,6 +18,7 @@ RES="${RES:-/storage/users/magnurbe/results}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 NEED_CORES="${NEED_CORES:-8}"; NEED_GB="${NEED_GB:-30}"
 NODES="${NODES:-$(for i in $(seq 1 40); do printf "compute-5-%d " "$i"; done)}"
+TAG="${TAG:-fin_}"
 
 E24="--ac-check --hydro-budget --dedup-ab --sync-q 0.15 --no-rt-zones --down-only --zone-rule --sweep-a --offers redispatch_realism/data/phase2_offers_2024_tail.csv --rt-reserve-e2"
 E35="--ac-check --hydro-budget --dedup-ab --sync-q 0.15 --no-rt-zones --down-only --biomass-down --zone-rule --sweep-a --offer-rule redispatch_realism/data/phase2_offer_rule.csv --rt-reserve-e2 --rt-reserve-po15 --p1-time-limit 1800"
@@ -23,19 +26,23 @@ M24="GAS=on MARKUP=on HYDRO=aligned_rc_observed RES=offered PUMPING=removed PUMP
 M35="BESS=on IDSTARTS=on HYDROTOPUP=on BALANCING=qualified"
 
 # name | environment in front of the runner | EXTRA | out folder
+# 2024 Active runs in the chain with the same flags as Partial and Passive (it was run apart before and its
+# real time replayed on another commit; review 29 Nov 2026). The NTC caches are rebuilt in new folders: the
+# zero-exchange reference dispatch changes with the 2035 waste block left out.
 STAGE1=(
-  "2024 Partial|$M24 PARTICIPATION=measured_all LANES=6|$E24|$RES/y24rule_part"
-  "2024 Passive|$M24 PARTICIPATION=passive LANES=6|$E24|$RES/y24rule_pas"
-  "NTC Trinity|NTC_ONLY=1 SCENARIO=trinity $M35 LANES=8|$E35|$RES/ntc35tri"
-  "NTC NECP|NTC_ONLY=1 SCENARIO=necp $M35 LANES=8|$E35|$RES/ntc35necp"
+  "2024 Active|$M24 LANES=6|$E24|$RES/${TAG}y24_act"
+  "2024 Partial|$M24 PARTICIPATION=measured_all LANES=6|$E24|$RES/${TAG}y24_part"
+  "2024 Passive|$M24 PARTICIPATION=passive LANES=6|$E24|$RES/${TAG}y24_pas"
+  "NTC Trinity|NTC_ONLY=1 SCENARIO=trinity $M35 LANES=8|$E35|$RES/${TAG}ntc35tri"
+  "NTC NECP|NTC_ONLY=1 SCENARIO=necp $M35 LANES=8|$E35|$RES/${TAG}ntc35necp"
 )
 STAGE2=(
-  "2035 Trinity Active|NTC_FROM=$RES/ntc35tri SCENARIO=trinity $M35 LANES=3|$E35|$RES/y35tri_act"
-  "2035 Trinity Partial|NTC_FROM=$RES/ntc35tri SCENARIO=trinity $M35 PARTICIPATION=measured_all LANES=3|$E35|$RES/y35tri_part"
-  "2035 Trinity Passive|NTC_FROM=$RES/ntc35tri SCENARIO=trinity $M35 PARTICIPATION=passive LANES=3|$E35|$RES/y35tri_pas"
-  "2035 NECP Active|NTC_FROM=$RES/ntc35necp SCENARIO=necp $M35 LANES=3|$E35|$RES/y35necp_act"
-  "2035 NECP Partial|NTC_FROM=$RES/ntc35necp SCENARIO=necp $M35 PARTICIPATION=measured_all LANES=3|$E35|$RES/y35necp_part"
-  "2035 NECP Passive|NTC_FROM=$RES/ntc35necp SCENARIO=necp $M35 PARTICIPATION=passive LANES=3|$E35|$RES/y35necp_pas"
+  "2035 Trinity Active|NTC_FROM=$RES/${TAG}ntc35tri SCENARIO=trinity $M35 LANES=3|$E35|$RES/${TAG}y35tri_act"
+  "2035 Trinity Partial|NTC_FROM=$RES/${TAG}ntc35tri SCENARIO=trinity $M35 PARTICIPATION=measured_all LANES=3|$E35|$RES/${TAG}y35tri_part"
+  "2035 Trinity Passive|NTC_FROM=$RES/${TAG}ntc35tri SCENARIO=trinity $M35 PARTICIPATION=passive LANES=3|$E35|$RES/${TAG}y35tri_pas"
+  "2035 NECP Active|NTC_FROM=$RES/${TAG}ntc35necp SCENARIO=necp $M35 LANES=3|$E35|$RES/${TAG}y35necp_act"
+  "2035 NECP Partial|NTC_FROM=$RES/${TAG}ntc35necp SCENARIO=necp $M35 PARTICIPATION=measured_all LANES=3|$E35|$RES/${TAG}y35necp_part"
+  "2035 NECP Passive|NTC_FROM=$RES/${TAG}ntc35necp SCENARIO=necp $M35 PARTICIPATION=passive LANES=3|$E35|$RES/${TAG}y35necp_pas"
 )
 
 free_nodes() {   # "node free_cores avail_gb", most free first, only nodes that meet the needs

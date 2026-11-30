@@ -20,7 +20,10 @@ NEED_CORES="${NEED_CORES:-8}"; NEED_GB="${NEED_GB:-30}"
 NODES="${NODES:-$(for i in $(seq 1 40); do printf "compute-5-%d " "$i"; done)}"
 TAG="${TAG:-fin_}"
 
-E24="--ac-check --hydro-budget --dedup-ab --sync-q 0.15 --no-rt-zones --down-only --zone-rule --sweep-a --offers redispatch_realism/data/phase2_offers_2024_tail.csv --rt-reserve-e2"
+# 2024 uses the same phase II buy-back rule as 2035 (--offer-rule, derived from REE's 2023-2024 offers), not REE's
+# recorded offers: upward bids already follow one rule in both years (decisions 2026-11-05), so downward bids do too
+# (Magnus, 30 Nov 2026).
+E24="--ac-check --hydro-budget --dedup-ab --sync-q 0.15 --no-rt-zones --down-only --zone-rule --sweep-a --offer-rule redispatch_realism/data/phase2_offer_rule.csv --rt-reserve-e2"
 E35="--ac-check --hydro-budget --dedup-ab --sync-q 0.15 --no-rt-zones --down-only --biomass-down --zone-rule --sweep-a --offer-rule redispatch_realism/data/phase2_offer_rule.csv --rt-reserve-e2 --rt-reserve-po15 --p1-time-limit 1800"
 M24="GAS=on MARKUP=on HYDRO=aligned_rc_observed RES=offered PUMPING=removed PUMPLIMIT=on IDSTARTS=on HYDROTOPUP=on BALANCING=qualified"
 M35="BESS=on IDSTARTS=on HYDROTOPUP=on BALANCING=qualified"

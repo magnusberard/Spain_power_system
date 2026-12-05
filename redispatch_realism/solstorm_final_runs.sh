@@ -7,7 +7,7 @@
 #
 #   bash redispatch_realism/solstorm_final_runs.sh plan1     show which node would get which run (starts nothing)
 #   bash redispatch_realism/solstorm_final_runs.sh start1    2024 Active + Partial + Passive, NTC precompute for Trinity + NECP
-#   bash redispatch_realism/solstorm_final_runs.sh plan2     the six 2035 runs (needs the NTC of their scenario: 52/52)
+#   bash redispatch_realism/solstorm_final_runs.sh plan2     the six 2035 runs (needs the NTC of their scenario: 53/53)
 #   bash redispatch_realism/solstorm_final_runs.sh start2
 #   bash redispatch_realism/solstorm_final_runs.sh status    progress of every run
 #
@@ -56,7 +56,7 @@ free_nodes() {   # "node free_cores avail_gb", most free first, only nodes that 
 }
 
 ntc_count() { grep -l "NTC-only run complete" "$1"/*/run_ntc.log 2>/dev/null | wc -l; }   # weeks whose NTC finished
-ntc_done() { [ "$(ntc_count "$1")" -ge 52 ]; }
+ntc_done() { [ "$(ntc_count "$1")" -ge 53 ]; }   # 2035: 52 weeks + 30 Dec (decision 3 Dec 2026)
 
 run_stage() {   # $1 = plan|start, rest = job lines
     local mode="$1"; shift
@@ -66,7 +66,7 @@ run_stage() {   # $1 = plan|start, rest = job lines
         if ls "$out"/lane-*.log >/dev/null 2>&1; then echo "  $name: already started ($out), skipped"; continue; fi
         if [[ "$env" == *NTC_FROM=* ]]; then
             src="${env#*NTC_FROM=}"; src="${src%% *}"
-            ntc_done "$src" || { echo "  $name: NTC in $src not complete yet ($(ntc_count "$src")/52), skipped"; continue; }
+            ntc_done "$src" || { echo "  $name: NTC in $src not complete yet ($(ntc_count "$src")/53), skipped"; continue; }
         fi
         jobs+=("$j")
     done
@@ -97,9 +97,9 @@ status() {
         IFS='|' read -r name env extra out <<< "$j"
         if ! ls "$out"/lane-*.log >/dev/null 2>&1; then printf "%-22s not started\n" "$name"; continue; fi
         if [[ "$name" == NTC* ]]; then
-            printf "%-22s NTC %s/52 | failed %s\n" "$name" "$(ntc_count "$out")" "$(grep -h "NTC FAILED" "$out"/lane-*.log 2>/dev/null | wc -l)"
+            printf "%-22s NTC %s/53 | failed %s\n" "$name" "$(ntc_count "$out")" "$(grep -h "NTC FAILED" "$out"/lane-*.log 2>/dev/null | wc -l)"
         else
-            n=53; [[ "$name" == 2035* ]] && n=52
+            n=53                     # chunks: 2024 52 weeks + 30-31 Dec, 2035 52 weeks + 30 Dec
             printf "%-22s markets %s/%s | done %s/%s | failed %s | lanes finished %s/%s\n" "$name" \
                 "$(ls "$out"/*/uc_state.json 2>/dev/null | wc -l)" "$n" "$(ls "$out"/*/summary.csv 2>/dev/null | wc -l)" "$n" \
                 "$(ls "$out"/*/FAILED 2>/dev/null | wc -l)" "$(grep -l "lane done" "$out"/lane-*.log 2>/dev/null | wc -l)" "$(ls "$out"/lane-*.log | wc -l)"

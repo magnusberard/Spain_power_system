@@ -14,7 +14,8 @@ the first start to the last finish, cpu_min = the parts' runtimes added up
 (plus the market runs of a split run, run_info_market.json; their wall time is
 not in runtime_min), merged_from = the part folders. The parts must agree
 on commit, branch, res_input, linear solver and config, or the merge stops
-(--force to merge anyway). Gaps and overlapping days stop it too.
+(--force to merge anyway; parts on different commits are then listed in
+run_info's part_commits). Gaps and overlapping days stop it too.
 """
 import argparse
 import datetime as dt
@@ -138,6 +139,8 @@ def main():
         host=", ".join(sorted({str(infos[p].get("host", "")) for p in parts})),
         merged_from=[p.name for p in parts], n_parts=len(parts),
     )
+    if len({infos[p].get("commit") for p in parts}) > 1:      # --force over commits: say which part ran on which
+        info["part_commits"] = {p.name: infos[p].get("commit") for p in parts}
     (out / "run_info.json").write_text(json.dumps(info, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"  {len(days)} days ({days[0]} .. {days[-1]}), AC hours {info['ac_hours_solved']}/{info['ac_hours_total']}, "
           f"wall {info['runtime_min']} min, cpu {info['cpu_min']} min")

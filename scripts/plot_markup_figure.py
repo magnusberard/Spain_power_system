@@ -85,7 +85,7 @@ for ax, d, col, model, title, loc in panels:
     dots.set_sizes([22])
     dots.set_alpha(1)
 axes[0].set_ylim(-0.4, 0.5)
-axes[0].set_ylabel("Lerner index [-]")
+axes[0].set_ylabel("Mark-up share [-]")
 OUT.parent.mkdir(parents=True, exist_ok=True)
 fig.savefig(OUT.with_suffix(".pdf"))
 fig.savefig(OUT.with_suffix(".png"), dpi=200)

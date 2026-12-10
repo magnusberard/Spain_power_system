@@ -147,6 +147,8 @@ function apply_markup!(nets, mk::MarkupCfg, date_str, day_ts)
             elseif f == "Coal"
                 k /= (1 - lc)
             end
+            # the cost before tax and mark-up, for what is priced at cost rather than as a bid (coal start fuel, unit_commitment.jl)
+            haskey(g, "cost_base") || (g["cost_base"] = g["cost"][1])
             g["cost"][1] *= k
         end
         push!(rows, (date = String(date_str), hour = Int(ts.hour), rsi = r, tax = tax, L_gas = lg, L_coal = lc,

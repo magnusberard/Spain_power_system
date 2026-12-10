@@ -15,3 +15,5 @@ Solar,Solar Thermal,0.0,0.161
 Wind,Onshore,0.0,0.107
 Wind,Offshore,0.0,0.107
 Hydro,mini_hydro,0.0,0.081
+Battery,Li-Ion,0.176,0.176
+Waste,Waste,0.0,0.086

@@ -24,19 +24,24 @@
 #   redispatch_realism/solstorm_start_year_pipeline.sh <out> k/N
 #
 #   FROM, TO (default 2024-01-01 .. 2024-12-31), DAYS (7), LANES (4 per node), IPOPT (ma57), DRY=1 (plan only)
-#   SCENARIO=trinity|necp: a 2035 run (scripts/make_run_config.jl --scenario: EMPIRE fleet, 52 study weeks on the
-#     2024 calendar with weather year 2015, TO defaults to 2024-12-29). Leave GAS, MARKUP and HYDRO out (the scenario
-#     sets its own switches) and PUMPING too (2024's real pumping). EXTRA for 2035: no --offers (REE's 2024 offers),
+#   SCENARIO=trinity|necp: a 2035 run (scripts/make_run_config.jl --scenario: EMPIRE fleet, 365 study days on the
+#     2024 calendar = weather year 2015, TO defaults to 2024-12-30, so the last chunk is the single day 30 Dec).
+#     Leave GAS, MARKUP and HYDRO out (the scenario sets its own switches) and PUMPING too (2024's real pumping). EXTRA for 2035: no --offers (REE's 2024 offers),
 #     --offer-rule redispatch_realism/data/phase2_offer_rule.csv instead; --zone-rule; --rt-reserve-e2 --rt-reserve-po15.
 #     And BESS=on (batteries with losses and wear, decided 2 Nov); --p1-time-limit 1800 (phase I without a solution on 8 Jan).
 #   NTC_ONLY=1: only the weeks' hourly NTC caches (hourly_ntc.csv), every week at once (no chaining; 2035 runs: the
 #     NTC depends on the DA profiles only, not on the previous week); NTC_FROM=<folder of such a run>: each week copies
 #     its precomputed hourly_ntc.csv before it starts (the chain reuses a cache only if its inputs match exactly).
+#   Adding days to a finished run (e.g. 30 Dec to a 52-week 2035 run): ADD_TAG=<tag> keeps the run's own
+#     config_markets.toml, chunks.txt, settings.txt and lane logs and writes config_markets_<tag>.toml etc. from this
+#     checkout; UC_STATE_IN=<file> seeds the first chunk (else it starts with the first-day rule); its date must be
+#     the day before FROM. E.g. ADD_TAG=d365 UC_STATE_IN=<out>/2024-12-23_2024-12-29/uc_state.json FROM=2024-12-30
+#     TO=2024-12-30 DAYS=1 LANES=1 ... <out> 1/1, and for its NTC: ADD_TAG=d365 NTC_ONLY=1 FROM=.. TO=.. DAYS=1.
 # Watch:   tail -n 2 <out>/lane-*.log ; ls <out>/*/uc_state.json | wc -l (weeks through the markets) ;
 #          ls <out>/*/summary.csv | wc -l (weeks finished)
 # Restart: the same command; finished weeks are skipped, a week with no summary.csv is run again.
 set -u
-[ $# -ge 2 ] || { sed -n '2,32p' "$0"; exit 1; }
+[ $# -ge 2 ] || { sed -n '2,39p' "$0"; exit 1; }
 OUT="$1"; PART="$2"
 K="${PART%%/*}"; N="${PART##*/}"
 [ "$K" -ge 1 ] && [ "$K" -le "$N" ] || { echo "part must be k/N with 1 <= k <= N"; exit 1; }
@@ -47,10 +52,20 @@ if [ -n "$SCENARIO" ]; then
     for v in GAS MARKUP; do [ "${!v:-off}" = "off" ] || { echo "SCENARIO=$SCENARIO: leave $v out (the scenario sets it)"; exit 1; }; done
     case " ${EXTRA:-} " in *" --offers "*|*" --unit-req "*) echo "SCENARIO=$SCENARIO: --offers / --unit-req are REE's 2024 data"; exit 1 ;; esac
 fi
-FROM="${FROM:-2024-01-01}"; TO="${TO:-$([ -n "$SCENARIO" ] && echo 2024-12-29 || echo 2024-12-31)}"; DAYS="${DAYS:-7}"; LANES="${LANES:-4}"; IPOPT="${IPOPT:-ma57}"
+FROM="${FROM:-2024-01-01}"; TO="${TO:-$([ -n "$SCENARIO" ] && echo 2024-12-30 || echo 2024-12-31)}"; DAYS="${DAYS:-7}"; LANES="${LANES:-4}"; IPOPT="${IPOPT:-ma57}"
 GAS="${GAS:-off}"; MARKUP="${MARKUP:-off}"
 EXTRA="${EXTRA:?set EXTRA to the redispatch flags (make_config.jl), e.g. the combined December setup}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+ADD_TAG="${ADD_TAG:-}"; SFX="${ADD_TAG:+_$ADD_TAG}"          # files of days added to a finished run
+CFG="$OUT/config_markets$SFX.toml"
+UC_STATE_IN="${UC_STATE_IN:-}"
+if [ -n "$UC_STATE_IN" ]; then                                # state for the first chunk: must exist and fit FROM
+    [ -f "$UC_STATE_IN" ] || { echo "UC_STATE_IN=$UC_STATE_IN not found"; exit 1; }
+    sdate="$(grep -o '"date" *: *"[0-9-]*"' "$UC_STATE_IN" | head -n1 | grep -o '[0-9]\{4\}-[0-9-]*')"
+    want="$(date -d "$FROM -1 day" +%Y-%m-%d)"
+    [ "$sdate" = "$want" ] || { echo "UC_STATE_IN is for ${sdate:-?}, FROM needs the end of $want"; exit 1; }
+    [ -n "$ADD_TAG" ] || { echo "UC_STATE_IN: set ADD_TAG too (days added to a run get their own config)"; exit 1; }
+fi
 mkdir -p "$OUT"
 
 # market options, exactly as scripts/run_markets_sequential.sh passes them
@@ -84,28 +99,30 @@ if [ -n "${DRY:-}" ]; then
         for i in "${!chunks[@]}"; do [ $(( i % G )) -eq "$g" ] && mine+=("${chunks[$i]}"); done
         echo "  lane p$K-l$lane: ${mine[*]:-none}"
     done
-    echo "  market options: --gas $GAS --markup $MARKUP ${ARGS[*]:-}"; echo "  EXTRA: $EXTRA"; exit 0
+    echo "  market options: --gas $GAS --markup $MARKUP ${ARGS[*]:-}"; echo "  EXTRA: $EXTRA"
+    echo "  config: $CFG${UC_STATE_IN:+ | first chunk starts from $UC_STATE_IN}"; exit 0
 fi
 
 if [ "$K" -eq 1 ]; then
-    if [ ! -f "$OUT/config_markets.toml" ]; then
+    if [ ! -f "$CFG" ]; then
         source "$REPO/scripts/solstorm_env.sh" "$IPOPT"
-        ( cd "$REPO" && julia --startup-file=no scripts/make_run_config.jl "$OUT/config_markets.toml.tmp" --stage markets \
+        ( cd "$REPO" && julia --startup-file=no scripts/make_run_config.jl "$CFG.tmp" --stage markets \
               --gas "$GAS" --markup "$MARKUP" ${ARGS[@]+"${ARGS[@]}"} ) || { echo "make_run_config FAILED"; exit 1; }
-        mv "$OUT/config_markets.toml.tmp" "$OUT/config_markets.toml"
-        printf "%s\n" "${chunks[@]}" > "$OUT/chunks.txt"
-        echo "GAS=$GAS MARKUP=$MARKUP ${ARGS[*]:-} | EXTRA=$EXTRA" > "$OUT/settings.txt"
+        mv "$CFG.tmp" "$CFG"
+        printf "%s\n" "${chunks[@]}" > "$OUT/chunks$SFX.txt"
+        echo "GAS=$GAS MARKUP=$MARKUP ${ARGS[*]:-} | EXTRA=$EXTRA${UC_STATE_IN:+ | UC_STATE_IN=$UC_STATE_IN} | repo $REPO ($(git -C "$REPO" rev-parse --short HEAD 2>/dev/null))" > "$OUT/settings$SFX.txt"
     fi
 else
-    while [ ! -f "$OUT/config_markets.toml" ]; do sleep 20; done      # part 1 writes it
+    while [ ! -f "$CFG" ]; do sleep 20; done      # part 1 writes it
 fi
 
 for lane in $(seq 1 "$LANES"); do
     g=$(( (K - 1) * LANES + lane - 1 ))
-    name="p$K-l$lane"
+    name="${ADD_TAG:+$ADD_TAG-}p$K-l$lane"
     launcher="nohup"; command -v setsid >/dev/null 2>&1 && launcher="setsid nohup"
     $launcher bash -c '
-        OUT="$1"; REPO="$2"; IPOPT="$3"; EXTRA="$4"; G="$5"; g="$6"; NTC_ONLY="$7"; NTC_FROM="$8"; shift 8; chunks=("$@")
+        OUT="$1"; REPO="$2"; IPOPT="$3"; EXTRA="$4"; G="$5"; g="$6"; NTC_ONLY="$7"; NTC_FROM="$8"; CFG="$9"; STATE0="${10}"
+        shift 10; chunks=("$@")
         cd "$REPO" && source scripts/solstorm_env.sh "$IPOPT"
         for i in "${!chunks[@]}"; do
             [ $(( i % G )) -eq "$g" ] || continue
@@ -116,7 +133,7 @@ for lane in $(seq 1 "$LANES"); do
                     echo "[$c] NTC done already, skipping"; continue
                 fi
                 t0=$(date +%s); echo "[$c] $(date +%H:%M) NTC start"
-                julia redispatch_realism/make_config.jl "$dir/config_ntc.toml" --source "$OUT/config_markets.toml" $EXTRA --in-chain --ntc-only                     > "$dir/make_config_ntc.log" 2>&1 || { echo "[$c] make_config FAILED"; continue; }
+                julia redispatch_realism/make_config.jl "$dir/config_ntc.toml" --source "$CFG" $EXTRA --in-chain --ntc-only                     > "$dir/make_config_ntc.log" 2>&1 || { echo "[$c] make_config FAILED"; continue; }
                 SPAIN_DAYS="$from:$to" SPAIN_CONFIG="$dir/config_ntc.toml" SPAIN_RESULTS="$dir" IPOPT_LINEAR_SOLVER="$IPOPT"                     julia --project=. run_market_chain.jl > "$dir/run_ntc.log" 2>&1
                 mins=$(( ($(date +%s) - t0 + 30) / 60 ))
                 if grep -q "NTC-only run complete" "$dir/run_ntc.log" && [ -f "$dir/hourly_ntc.csv" ]; then
@@ -128,7 +145,9 @@ for lane in $(seq 1 "$LANES"); do
             fi
             if [ -f "$dir/summary.csv" ]; then echo "[$c] done already, skipping"; continue; fi
             prev=""; state=""
-            if [ "$i" -gt 0 ]; then
+            if [ "$i" -eq 0 ] && [ -n "$STATE0" ]; then           # UC_STATE_IN: days added to a finished run
+                prev="$(dirname "$STATE0")"; state="$STATE0"
+            elif [ "$i" -gt 0 ]; then
                 prev="$OUT/${chunks[$((i - 1))]}"
                 waited=0
                 while [ ! -f "$prev/uc_state.json" ]; do
@@ -145,7 +164,7 @@ for lane in $(seq 1 "$LANES"); do
             fi
             t0=$(date +%s)
             echo "[$c] $(date +%H:%M) start${state:+ (state from $(basename "$prev"))}"
-            julia redispatch_realism/make_config.jl "$dir/config_inchain.toml" --source "$OUT/config_markets.toml" $EXTRA --in-chain \
+            julia redispatch_realism/make_config.jl "$dir/config_inchain.toml" --source "$CFG" $EXTRA --in-chain \
                 > "$dir/make_config.log" 2>&1 || { echo "[$c] make_config FAILED"; touch "$dir/FAILED"; exit 1; }
             SPAIN_DAYS="$from:$to" SPAIN_CONFIG="$dir/config_inchain.toml" SPAIN_RESULTS="$dir" SPAIN_UC_STATE_IN="$state" \
                 IPOPT_LINEAR_SOLVER="$IPOPT" julia --project=. run_market_chain.jl > "$dir/run.log" 2>&1
@@ -158,7 +177,7 @@ for lane in $(seq 1 "$LANES"); do
             fi
         done
         echo "lane done"
-    ' _ "$OUT" "$REPO" "$IPOPT" "$EXTRA" "$G" "$g" "${NTC_ONLY:-}" "${NTC_FROM:-}" "${chunks[@]}" > "$OUT/lane-$name.log" 2>&1 < /dev/null &
+    ' _ "$OUT" "$REPO" "$IPOPT" "$EXTRA" "$G" "$g" "${NTC_ONLY:-}" "${NTC_FROM:-}" "$CFG" "$UC_STATE_IN" "${chunks[@]}" > "$OUT/lane-$name.log" 2>&1 < /dev/null &
     echo "  $name (pid $!)"
 done
 sleep 2

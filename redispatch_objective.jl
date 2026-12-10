@@ -196,6 +196,7 @@ end
 rd_is_storage(g) = g["fuel"] == "Battery" ||
                    (g["fuel"] == "Hydro" && lowercase(g["technology"]) in ("reservoir", "pumped_storage"))
 
+const RD_MARKUP_FALLBACK_WARNED = Set{String}()
 function rd_markups(bids, g)
     k = lowercase("$(g["fuel"]):$(g["technology"])")
     haskey(bids.by_type, k) && return bids.by_type[k]
@@ -205,7 +206,14 @@ function rd_markups(bids, g)
     # not the global default: with down_markup = 0 a missing technology refunded 100 % of p_DA, so
     # turning it down cost nothing (solar thermal, 3.1 TWh in 2024 before 26 Oct).
     same = [v for (kk, v) in bids.by_type if startswith(kk, f * ":")]
-    isempty(same) && return (bids.up_markup, bids.down_markup)
+    if isempty(same)
+        # A fuel with no row at all falls back to the global default, which with down_markup = 0
+        # makes turning it down free (batteries and EMPIRE waste in 2035 before 29 Nov). Say so once.
+        f in RD_MARKUP_FALLBACK_WARNED ||
+            (push!(RD_MARKUP_FALLBACK_WARNED, f);
+             @warn "redispatch bids: no row for fuel \"$f\" ($k); using the default mark-ups ($(bids.up_markup), $(bids.down_markup))")
+        return (bids.up_markup, bids.down_markup)
+    end
     return (sum(first, same) / length(same), sum(last, same) / length(same))
 end
 

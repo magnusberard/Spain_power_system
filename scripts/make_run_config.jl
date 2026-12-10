@@ -56,8 +56,8 @@
 #
 #   --scenario S         a 2035 run: trinity or necp sets [scenario] label and
 #                        empire_dir and the 2035 switches (SCENARIO_ON below: gas
-#                        efficiency, mark-ups, unit commitment, 52 weeks of weather
-#                        year 2015, islands out, cross-border off, coal
+#                        efficiency, mark-ups, unit commitment, 365 days of weather
+#                        year 2015 (53 key weeks; the runs stop at 30 Dec), islands out, cross-border off, coal
 #                        redispatchable, SDDP rule curves). config.toml itself keeps
 #                        the 2024 defaults. Train the water values with the same
 #                        copy: SPAIN_CONFIG=<out.toml> julia midterm_sddp4.jl
@@ -88,12 +88,16 @@ const SCENARIO_ON = [("costs.gas_unit_efficiency", "enabled", "true"),
                      ("costs.markup", "enabled", "true"),
                      ("unit_commitment", "enabled", "true"),
                      ("weeks", "enabled", "true"),
-                     ("weeks", "n_weeks", "52"),
-                     ("weeks", "key_file", "\"Data/sample_weeks_2015_year.csv\""),
+                     # 52 weeks + week 53 (30 Dec 2024 = 31 Dec 2015, ScenarioData rows 8737-8760), so the
+                     # 365 study days are exactly weather year 2015 (decision 3 Dec 2026); a run uses
+                     # only its SPAIN_DAYS, so week 53 runs just 30 Dec (the pipeline's 2035 TO)
+                     ("weeks", "n_weeks", "53"),
+                     ("weeks", "key_file", "\"Data/sample_weeks_2015_year_53.csv\""),
                      ("islands", "exclude_from_market", "true"),
                      ("islands", "remove_isolated", "true"),
                      ("crossborder", "enabled", "false"),
                      ("redispatch", "frozen_fuels", "[\"Nuclear\", \"Biomass\"]"),
+                     ("chp", "scenario_skip_blocks", "[\"waste\"]"),   # EMPIRE's Bio + Waste carry this fleet (review 29 Nov)
                      ("midterm4", "es_rule_curve_file", "\"Data/hydro_state/es_rule_curves_2014_2023.csv\"")]
 const GAS_ON = [("costs.gas_unit_efficiency", "enabled", "true"),
                 ("unit_commitment", "enabled", "true"),

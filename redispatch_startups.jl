@@ -304,6 +304,10 @@ function su_commit!(su, g)
     g["pg"]   = ml * inst
     s = get(g, "smax", Inf)
     q = isfinite(s) ? s : inst / 0.9
+    # Same band as a running synchronous unit (data_preparation.jl, [generators].sync_q_frac,
+    # P.O. 7.4): a started unit gets ±sync_q_frac·installed, not its whole MVA circle (review 29 Nov, K1).
+    # q stays > 0, so su_is_off still sees the unit as on.
+    SYNC_Q_FRAC[] > 0 && (q = min(q, SYNC_Q_FRAC[] * inst))
     g["qmax"], g["qmin"] = q, -q
     return ml * inst * BASEMVA, start
 end

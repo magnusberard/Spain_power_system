@@ -147,21 +147,26 @@ function uc_units_for(nets, date_str, ucc, fp; fuel_th = nothing)
     end
     # Coal ([unit_commitment.coal]): class by installed MW; start fuel priced at
     # the unit's own fuel + CO2 cost per MWh of fuel = its EUR/MWh_el cost × eta
-    # (the model's coal cost is one figure incl. CO2; VOM ignored here).
+    # (the model's coal cost is one figure incl. CO2; VOM ignored here). The cost is the one before the generation
+    # tax and the coal mark-up (g["cost_base"], set by apply_markup!): the bid carries both, the fuel burnt at a
+    # start does not (was the marked-up cost, start fuel ~32 % too dear in 2024; Lars Erik, 29 Nov 2026).
     cc = get(ucc, :coal, nothing)
     if cc !== nothing
         cmw = Dict{String,Float64}(); cvc = Dict{String,Vector{Float64}}(); cinst = Dict{String,Float64}()
+        cbase = Dict{String,Vector{Float64}}()
         for (h, net) in enumerate(nets), (_, g) in net.gens
             g["fuel"] == "Coal" || continue
             cmw[g["name"]]   = max(get(cmw, g["name"], 0.0), g["pmax"] * BASEMVA)
             get!(cvc, g["name"], fill(g["cost"][1] / BASEMVA, H))[h] = g["cost"][1] / BASEMVA
+            b = Float64(get(g, "cost_base", g["cost"][1])) / BASEMVA
+            get!(cbase, g["name"], fill(b, H))[h] = b
             cinst[g["name"]] = Float64(get(g, "installed_mw", g["pmax"] * BASEMVA))
         end
         for (name, m) in cmw
             (m >= 1.0 && cinst[name] >= cc.min_mw) || continue
             p = cinst[name] >= cc.large_min_mw ? cc.large : cc.small
-            # start fuel at the unit's lowest hourly cost (= fuel + CO2 when no mark-up)
-            start_per_mw = p.wear_eur_per_mw + cc.start_fuel_mwh_per_mw * minimum(cvc[name]) * cc.eta
+            # start fuel at the unit's lowest hourly cost before tax and mark-up (= fuel + CO2, + VOM)
+            start_per_mw = p.wear_eur_per_mw + cc.start_fuel_mwh_per_mw * minimum(cbase[name]) * cc.eta
             units[name] = UCUnit(name, m, p.min_load, p.min_up, p.min_down, start_per_mw * m,
                                  sum(cvc[name]) / length(cvc[name]), cvc[name])
         end

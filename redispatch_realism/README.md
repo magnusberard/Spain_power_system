@@ -1162,7 +1162,9 @@ fix A 24/24 hours solved, Besós 5 skipped twice, cost of the same 18 hours +1.2
 
 **2035 in the year pipeline (9 Nov).** `SCENARIO=trinity|necp redispatch_realism/solstorm_start_year_pipeline.sh`:
 `make_run_config.jl --scenario` (EMPIRE fleet, 52 study weeks on the 2024 calendar, weather year 2015, its own water
-values `Data/*_sddp4_<label>.csv`), TO defaults to 2024-12-29; refuses GAS/MARKUP/HYDRO/PUMPING/PUMPLIMIT (2024 only;
+values `Data/*_sddp4_<label>.csv`), TO defaults to 2024-12-29 (since 3 Dec: 2024-12-30, week 53 of
+`Data/sample_weeks_2015_year_53.csv` = 31 Dec 2015, so 365 days are exactly weather year 2015; ADD_TAG + UC_STATE_IN
+add that day to a finished 52-week run); refuses GAS/MARKUP/HYDRO/PUMPING/PUMPLIMIT (2024 only;
 the chain stops on the last two in scenario runs) and `--offers` / `--unit-req` (REE's 2024 data). The REE-hour inputs
 and what replaces them: zone needs → `--zone-rule`; real-time reserve → `--rt-reserve-po15`; phase II's offers →
 `--offer-rule data/phase2_offer_rule.csv`; named units (fix 2) → dropped (9 Nov).

@@ -1628,6 +1628,12 @@ minihydro_min_frac     = 0.90
 # AC redispatch sees the injection.  Industrial CHP sits at industrial sites,
 # so concentrating beats spreading over all 1 057 load buses.
 siting_buses = 100
+# Blocks left out of scenario runs ([scenario].label other than "2024"), in the
+# market chain and in the mid-term SDDP alike.  2035 configs set ["waste"]
+# (scripts/make_run_config.jl SCENARIO_ON): the waste block is ENTSO-E's 2024
+# Biomass + Waste, the same fleet as EMPIRE's Bio and Waste units, which the
+# scenario already carries (code review 29 Nov 2026, R7-2/C7).
+scenario_skip_blocks = []
 
 # Per-day block sizes [MW], overriding the defaults above.
 [chp.by_date."2024-07-08"]
@@ -3727,9 +3733,14 @@ crossborder_split = "country_total"
 # redispatch load is scaled by (1 − loss_share).  Only the redispatch: the market
 # stages keep the full demand.
 #   0.0     — off (the previous behaviour).
-#   ~0.010  — the model's own AC loss share in December 2024
-#             (python redispatch_realism/settle.py results/<run> prints it).
-# Leave at 0.0 for 2035 weeks runs: EMPIRE demand is not an OMIE busbar figure.
+#   > 0     — the run's own AC loss share (losses ÷ unscaled redispatch load,
+#             solved hours; python redispatch_realism/settle.py results/<run>
+#             prints it). redispatch_realism/make_config.jl sets it per
+#             scenario: 2024 0.0222, Trinity 0.0187, NECP 0.0275 (code review
+#             29 Nov 2026). 2035 too: EMPIRE's period-1 Spanish demand (232.6 TWh)
+#             equals REE's busbar demand, so it is taken to hold the losses as
+#             well (our assumption); 0.0 there would book all 2035 losses as
+#             redispatch up.
 loss_share = 0.0
 
 # Reactive power only from equipment that is running (step RD3).  Off, a

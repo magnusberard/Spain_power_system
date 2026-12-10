@@ -464,8 +464,10 @@ if SCEN_ACTIVE
                 v isa Real && push!(get!(by_month, (month(Date(String(dt))), String(k)), Float64[]),
                                     Float64(v))
             end
+            skip = String.(get(chp, "scenario_skip_blocks", String[]))   # same rule as the chain
             for (key, tech) in (("gas", "Cogeneration"), ("waste", "Waste_CHP"),
                                 ("minihydro", "Mini_hydro"))
+                key in skip && continue
                 dflt = Float64(get(chp, key * "_mw", 0.0))
                 mw_month = m -> haskey(by_month, (m, key * "_mw")) ? mean(by_month[(m, key * "_mw")]) : dflt
                 pmax_t = [mean(mw_month(month(BGN_DATE + Day(7 * (t - 1) + k))) for k in 0:6)

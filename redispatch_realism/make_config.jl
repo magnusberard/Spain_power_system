@@ -79,7 +79,12 @@ function main(args)
     set!(cfg, "redispatch.from_saved", "BAL")
     set!(cfg, "redispatch.only", "")
     if !("--no-realism" in args)
-        set!(cfg, "redispatch.loss_share", 0.0101)
+        # Each run's own AC loss share (losses ÷ unscaled redispatch load, solved hours of the final runs y24rule,
+        # y35tri_act, y35necp_act; code review 29 Nov 2026, C7/C8). Demand of both years is taken as busbar demand
+        # that already holds the losses (2024: OMIE, Orden ITC/3353/2010; 2035: assumption, EMPIRE's period-1
+        # demand 232.6 TWh = REE's busbar demand). Was 0.0101 for every run (the December 2024 share on an older grid).
+        lbl = String(get(get(cfg, "scenario", Dict()), "label", "2024"))
+        set!(cfg, "redispatch.loss_share", Dict("2024" => 0.0222, "Trinity" => 0.0187, "NECPEssentials" => 0.0275)[lbl])
         set!(cfg, "redispatch.q_requires_online", true)
         set!(cfg, "redispatch.objective", "ree")
         set!(cfg, "redispatch.power_flow", "AC")
